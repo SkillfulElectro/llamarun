@@ -1,0 +1,2030 @@
+diff --git a/.gitignore b/.gitignore
+index cc52c3d..bbc318a 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,8 +1,8 @@
+ # Binaries
+ /bin/
+ /dist/
+-llamarun
+-llamarun.exe
++/llamarun
++/llamarun.exe
+ 
+ # Test & coverage artifacts
+ *.out
+diff --git a/README.md b/README.md
+index 03badbc..aae262d 100644
+--- a/README.md
++++ b/README.md
+@@ -7,6 +7,8 @@ Unlike Electron GUIs or background daemons that hold onto hundreds of megabytes
+ ## Key Features
+ 
+ - **Zero-Overhead Memory Release**: Uses `syscall.Exec` on Linux/macOS to replace the launcher process directly with `llama-server`. On Windows, spawns `llama-server.exe` cleanly and exits.
++- **Versioned `llama.cpp` Catalog (`llamacpp/`)**: Lists every binary, CLI flag, compute backend, model architecture, quantization format, feature, and environment variable for each `llama.cpp` release (with all files for `current` bundled via `embed.FS` and overridable on disk).
++- **Configurable Llama & Vendor Directories**: Set `--llama-dir` (`LLAMARUN_LLAMA_DIR`) to point at any `llama.cpp` build/install directory and `--vendor-dir` (`LLAMARUN_VENDOR_DIR`) for vendor GPU runtimes, GGML backend plugins (`GGML_BACKEND_DIR`), and shared libraries.
+ - **Native GGUF Header Parser**: Reads GGUF v2/v3 headers and tensor tables in milliseconds to detect architecture, MoE expert counts, looped-layer layouts, and exact MiB per block without loading the model.
+ - **Hardware-Aware Auto-Tuning**:
+   - Detects Intel hybrid Performance (P) cores on Linux (`/sys/devices/cpu_core/cpus`) and Apple Silicon P-cores on macOS (`sysctl`) so slow E-cores never stall CPU MoE passes.
+@@ -27,7 +29,17 @@ Download the binary for your OS from the **Releases** page:
+ 
+ ```bash
+ chmod +x llamarun-linux-amd64
+-./llamarun-linux-amd64 --server ./llama-server --model /path/to/model.gguf
++./llamarun-linux-amd64 \
++  --llama-dir /opt/llama.cpp/build/bin \
++  --vendor-dir /opt/vendor/cuda \
++  --model /path/to/model.gguf
++```
++
++### Inspect Everything Supported for a `llama.cpp` Version
++
++```bash
++./llamarun --list-versions
++./llamarun --llama-version current --list-catalog
+ ```
+ 
+ ### Build From Source (Go 1.23+, Zero External Dependencies)
+@@ -35,7 +47,7 @@ chmod +x llamarun-linux-amd64
+ ```bash
+ go test -race ./...
+ go build -ldflags="-s -w" -o llamarun ./cmd/llamarun
+-./llamarun --server ./llama-server --model /path/to/Inkling-2-Mini-UD-IQ3_XXS.gguf
++./llamarun --llama-dir ./llama.cpp/build/bin --vendor-dir ./vendor --model /path/to/Inkling-2-Mini-UD-IQ3_XXS.gguf
+ ```
+ 
+ ### Optional LLM Guidance
+diff --git a/cmd/llamarun/main.go b/cmd/llamarun/main.go
+index e22babf..4e3997f 100644
+--- a/cmd/llamarun/main.go
++++ b/cmd/llamarun/main.go
+@@ -5,9 +5,12 @@ import (
+ 	"flag"
+ 	"fmt"
+ 	"os"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/llamarun/llamarun/internal/advisor"
++	"github.com/llamarun/llamarun/internal/catalog"
++	"github.com/llamarun/llamarun/internal/dirs"
+ 	"github.com/llamarun/llamarun/internal/executil"
+ 	"github.com/llamarun/llamarun/internal/gguf"
+ 	"github.com/llamarun/llamarun/internal/hardware"
+@@ -19,9 +22,28 @@ import (
+ 
+ var version = "dev"
+ 
++type stringSliceFlag []string
++
++func (s *stringSliceFlag) String() string {
++	return strings.Join(*s, " ")
++}
++
++func (s *stringSliceFlag) Set(val string) error {
++	trimmed := strings.TrimSpace(val)
++	if trimmed != "" {
++		*s = append(*s, trimmed)
++	}
++	return nil
++}
++
+ func main() {
+ 	var (
+-		serverPath   = flag.String("server", "llama-server", "Path to llama-server binary")
++		llamaDir     = flag.String("llama-dir", os.Getenv("LLAMARUN_LLAMA_DIR"), "Directory containing llama.cpp binaries (e.g. /opt/llama.cpp or ./llama.cpp/build/bin)")
++		vendorDir    = flag.String("vendor-dir", os.Getenv("LLAMARUN_VENDOR_DIR"), "Directory containing vendor GPU/GGML backend libraries and optional llamacpp/ catalog overrides")
++		llamaVersion = flag.String("llama-version", envOrDefault("LLAMARUN_LLAMA_VERSION", "current"), "llama.cpp catalog version under llamacpp/ (default: current)")
++		listVersions = flag.Bool("list-versions", false, "List all llama.cpp versions registered in llamacpp/index.json and exit")
++		listCatalog  = flag.Bool("list-catalog", false, "Print all binaries, flags, backends, architectures, quantizations, features, and env vars for the selected llama.cpp version and exit")
++		serverPath   = flag.String("server", "llama-server", "Path to llama-server binary (auto-resolved inside --llama-dir when unset)")
+ 		modelPath    = flag.String("model", "", "Path to GGUF model file")
+ 		draftPath    = flag.String("draft", "", "Optional path to speculative draft GGUF (e.g. DSpark)")
+ 		profileName  = flag.String("profile", "", "Load a saved JSON profile by name or file path")
+@@ -34,6 +56,8 @@ func main() {
+ 		aiAPIKey     = flag.String("ai-api-key", os.Getenv("LLAMARUN_AI_API_KEY"), "Optional LLM advisor API key")
+ 		askQuestion  = flag.String("ask", "", "Ask the configured LLM advisor a question and exit")
+ 	)
++	var extraFlags stringSliceFlag
++	flag.Var(&extraFlags, "extra-flag", "Additional llama-server argument from the catalog (repeatable, e.g. --extra-flag --metrics)")
+ 	flag.Parse()
+ 
+ 	if *showVersion {
+@@ -41,6 +65,31 @@ func main() {
+ 		return
+ 	}
+ 
++	searchDirs := dirs.CatalogSearchDirs(*vendorDir, *llamaDir)
++
++	if *listVersions {
++		idx, src, err := catalog.LoadIndex(searchDirs...)
++		if err != nil {
++			fmt.Fprintf(os.Stderr, "error loading llamacpp catalog index: %v\n", err)
++			os.Exit(1)
++		}
++		fmt.Printf("Catalog index (%s), default=%s:\n", src, idx.DefaultVersion)
++		for _, v := range idx.Versions {
++			fmt.Printf("  %-14s %-38s build=%s channel=%s\n", v.ID, v.Label, v.Build, v.Channel)
++		}
++		return
++	}
++
++	verCat, catErr := catalog.LoadVersion(*llamaVersion, searchDirs...)
++	if *listCatalog {
++		if catErr != nil {
++			fmt.Fprintf(os.Stderr, "error loading llama.cpp catalog %q: %v\n", *llamaVersion, catErr)
++			os.Exit(1)
++		}
++		printFullCatalog(verCat)
++		return
++	}
++
+ 	hw := hardware.Detect()
+ 
+ 	var info gguf.ModelInfo
+@@ -56,15 +105,24 @@ func main() {
+ 		info = gguf.FallbackInfo("model.gguf")
+ 	}
+ 
+-	caps := probe.DetectCapabilities(*serverPath)
++	resolvedServer := dirs.ResolveServerBinary(*llamaDir, *serverPath)
++	runtimeEnv := dirs.BuildRuntimeEnv(*llamaDir, *vendorDir, nil)
++	caps := probe.DetectCapabilitiesWithEnv(resolvedServer, runtimeEnv)
++
+ 	cfg := planner.DefaultConfig(hw, info, caps)
+-	cfg.ServerPath = *serverPath
++	cfg.LlamaDir = *llamaDir
++	cfg.VendorDir = *vendorDir
++	cfg.LlamaVersion = *llamaVersion
++	cfg.ServerPath = resolvedServer
+ 	if *modelPath != "" {
+ 		cfg.ModelPath = *modelPath
+ 	}
+ 	if *draftPath != "" {
+ 		cfg.DraftModelPath = *draftPath
+ 	}
++	if len(extraFlags) > 0 {
++		cfg.ExtraFlags = append(cfg.ExtraFlags, extraFlags...)
++	}
+ 
+ 	if *profileName != "" {
+ 		loaded, err := profile.Load(*profileName)
+@@ -73,6 +131,16 @@ func main() {
+ 			os.Exit(1)
+ 		}
+ 		cfg = loaded
++		if *llamaDir != "" {
++			cfg.LlamaDir = *llamaDir
++		}
++		if *vendorDir != "" {
++			cfg.VendorDir = *vendorDir
++		}
++		if cfg.LlamaVersion == "" {
++			cfg.LlamaVersion = *llamaVersion
++		}
++		cfg.ServerPath = dirs.ResolveServerBinary(cfg.LlamaDir, cfg.ServerPath)
+ 	}
+ 
+ 	advCfg := advisor.Config{
+@@ -119,14 +187,16 @@ func main() {
+ 	if *nonInter {
+ 		budget := planner.CalculateBudget(cfg, hw, info, caps)
+ 		args := planner.BuildArgs(cfg, budget, caps)
+-		if err := executil.Handoff(cfg.ServerPath, args, cfg.ExtraEnv); err != nil {
++		targetBin := dirs.ResolveServerBinary(cfg.LlamaDir, cfg.ServerPath)
++		handoffEnv := dirs.BuildRuntimeEnv(cfg.LlamaDir, cfg.VendorDir, cfg.ExtraEnv)
++		if err := executil.Handoff(targetBin, args, handoffEnv); err != nil {
+ 			fmt.Fprintf(os.Stderr, "failed to launch llama-server: %v\n", err)
+ 			os.Exit(1)
+ 		}
+ 		return
+ 	}
+ 
+-	app := tui.New(hw, info, caps, cfg, advCfg)
++	app := tui.New(hw, info, caps, cfg, advCfg, verCat)
+ 	finalCfg, shouldLaunch, err := app.Run()
+ 	if err != nil {
+ 		fmt.Fprintf(os.Stderr, "tui error: %v\n", err)
+@@ -138,9 +208,53 @@ func main() {
+ 
+ 	budget := planner.CalculateBudget(finalCfg, hw, info, caps)
+ 	args := planner.BuildArgs(finalCfg, budget, caps)
+-	fmt.Printf("\nHanding off to %s (releasing llamarun memory)...\n\n", finalCfg.ServerPath)
+-	if err := executil.Handoff(finalCfg.ServerPath, args, finalCfg.ExtraEnv); err != nil {
++	targetBin := dirs.ResolveServerBinary(finalCfg.LlamaDir, finalCfg.ServerPath)
++	handoffEnv := dirs.BuildRuntimeEnv(finalCfg.LlamaDir, finalCfg.VendorDir, finalCfg.ExtraEnv)
++	fmt.Printf("\nHanding off to %s (releasing llamarun memory)...\n\n", targetBin)
++	if err := executil.Handoff(targetBin, args, handoffEnv); err != nil {
+ 		fmt.Fprintf(os.Stderr, "failed to launch llama-server: %v\n", err)
+ 		os.Exit(1)
+ 	}
+ }
++
++func envOrDefault(key, fallback string) string {
++	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
++		return v
++	}
++	return fallback
++}
++
++func printFullCatalog(cat *catalog.VersionCatalog) {
++	fmt.Printf("Catalog: %s (source: %s)\n\n", cat.Summary(), cat.Source)
++	fmt.Printf("Binaries (%d):\n", len(cat.Binaries))
++	for _, b := range cat.Binaries {
++		fmt.Printf("  %-26s [%s] %s\n", b.Name, b.Role, b.Description)
++	}
++	fmt.Printf("\nBackends (%d):\n", len(cat.Backends))
++	for _, b := range cat.Backends {
++		fmt.Printf("  %-10s %-28s plugin=%s vendor_subdir=%s\n", b.ID, b.Label, b.PluginPattern, b.VendorSubdir)
++	}
++	fmt.Printf("\nFlags (%d):\n", len(cat.Flags))
++	for _, f := range cat.Flags {
++		short := ""
++		if f.Short != "" {
++			short = " (" + f.Short + ")"
++		}
++		fmt.Printf("  %-32s [%-11s %-6s] %s\n", f.Flag+short, f.Category, f.Type, f.Description)
++	}
++	fmt.Printf("\nArchitectures (%d): ", len(cat.Architectures))
++	archIDs := make([]string, 0, len(cat.Architectures))
++	for _, a := range cat.Architectures {
++		archIDs = append(archIDs, a.ID)
++	}
++	fmt.Println(strings.Join(archIDs, ", "))
++
++	fmt.Printf("Quantizations (%d): ", len(cat.Quantizations))
++	qNames := make([]string, 0, len(cat.Quantizations))
++	for _, q := range cat.Quantizations {
++		qNames = append(qNames, q.Name)
++	}
++	fmt.Println(strings.Join(qNames, ", "))
++	fmt.Printf("Speculative types: %s\n", strings.Join(cat.Features.SpeculativeTypes, ", "))
++	fmt.Printf("HTTP endpoints: %s\n", strings.Join(cat.Features.HTTPEndpoints, ", "))
++}
+diff --git a/examples/inkling-2-mini-100k.json b/examples/inkling-2-mini-100k.json
+index bad434f..d52edd6 100644
+--- a/examples/inkling-2-mini-100k.json
++++ b/examples/inkling-2-mini-100k.json
+@@ -1,6 +1,9 @@
+ {
+   "name": "inkling-2-mini-100k",
+-  "server_path": "./llama-server",
++  "llama_dir": "/opt/llama.cpp/build/bin",
++  "vendor_dir": "/opt/vendor",
++  "llama_version": "current",
++  "server_path": "llama-server",
+   "model_path": "/path/to/Inkling-2-Mini-UD-IQ3_XXS.gguf",
+   "ctx_size": 100000,
+   "kv_cache_type": "q8_0",
+diff --git a/examples/inkling-2-mini-32k-fast.json b/examples/inkling-2-mini-32k-fast.json
+index e73cd08..e52a6d0 100644
+--- a/examples/inkling-2-mini-32k-fast.json
++++ b/examples/inkling-2-mini-32k-fast.json
+@@ -1,6 +1,9 @@
+ {
+   "name": "inkling-2-mini-32k-fast",
+-  "server_path": "./llama-server",
++  "llama_dir": "/opt/llama.cpp/build/bin",
++  "vendor_dir": "/opt/vendor",
++  "llama_version": "current",
++  "server_path": "llama-server",
+   "model_path": "/path/to/Inkling-2-Mini-UD-IQ3_XXS.gguf",
+   "ctx_size": 32768,
+   "kv_cache_type": "f16",
+diff --git a/internal/catalog/catalog.go b/internal/catalog/catalog.go
+new file mode 100644
+index 0000000..d1b707c
+--- /dev/null
++++ b/internal/catalog/catalog.go
+@@ -0,0 +1,322 @@
++package catalog
++
++import (
++	"encoding/json"
++	"fmt"
++	"io/fs"
++	"os"
++	"path/filepath"
++	"sort"
++	"strings"
++
++	"github.com/llamarun/llamarun/llamacpp"
++)
++
++// Index describes llamacpp/index.json listing every supported llama.cpp version.
++type Index struct {
++	SchemaVersion  int            `json:"schema_version"`
++	DefaultVersion string         `json:"default_version"`
++	Versions       []VersionEntry `json:"versions"`
++}
++
++// VersionEntry identifies one version folder inside llamacpp/.
++type VersionEntry struct {
++	ID       string `json:"id"`
++	Label    string `json:"label"`
++	Build    string `json:"build"`
++	Channel  string `json:"channel"`
++	Dir      string `json:"dir"`
++	Manifest string `json:"manifest"`
++	Default  bool   `json:"default"`
++	Notes    string `json:"notes"`
++}
++
++// Manifest describes <version>/manifest.json.
++type Manifest struct {
++	SchemaVersion       int               `json:"schema_version"`
++	Version             string            `json:"version"`
++	LlamaCppBuild       string            `json:"llama_cpp_build"`
++	Channel             string            `json:"channel"`
++	GGUFVersions        []int             `json:"gguf_versions"`
++	DefaultServerBinary string            `json:"default_server_binary"`
++	Files               map[string]string `json:"files"`
++}
++
++type BinarySpec struct {
++	Name        string `json:"name"`
++	Role        string `json:"role"`
++	Primary     bool   `json:"primary"`
++	Description string `json:"description"`
++}
++
++type FlagSpec struct {
++	Flag        string   `json:"flag"`
++	Short       string   `json:"short"`
++	Category    string   `json:"category"`
++	Type        string   `json:"type"`
++	Default     string   `json:"default"`
++	Values      []string `json:"values,omitempty"`
++	Description string   `json:"description"`
++}
++
++type BackendSpec struct {
++	ID                string   `json:"id"`
++	Vendor            string   `json:"vendor"`
++	Label             string   `json:"label"`
++	OS                []string `json:"os"`
++	PluginPattern     string   `json:"plugin_pattern"`
++	VendorSubdir      string   `json:"vendor_subdir"`
++	EnvVars           []string `json:"env_vars"`
++	SupportsFlashAttn bool     `json:"supports_flash_attn"`
++	SupportsKVQuant   bool     `json:"supports_kv_quant"`
++}
++
++type ArchSpec struct {
++	ID        string `json:"id"`
++	Family    string `json:"family"`
++	MoE       bool   `json:"moe"`
++	Looped    bool   `json:"looped"`
++	HybridSSM bool   `json:"hybrid_ssm"`
++}
++
++type QuantSpec struct {
++	Name        string  `json:"name"`
++	GGMLType    int     `json:"ggml_type"`
++	BPW         float64 `json:"bpw"`
++	KVSupported bool    `json:"kv_supported"`
++	Notes       string  `json:"notes"`
++}
++
++type FeatureSpec struct {
++	Version          string   `json:"version"`
++	SpeculativeTypes []string `json:"speculative_types"`
++	FlashAttnModes   []string `json:"flash_attn_modes"`
++	SplitModes       []string `json:"split_modes"`
++	PoolingTypes     []string `json:"pooling_types"`
++	RoPEScalingTypes []string `json:"rope_scaling_types"`
++	ReasoningFormats []string `json:"reasoning_formats"`
++	KVCacheTypes     []string `json:"kv_cache_types"`
++	HTTPEndpoints    []string `json:"http_endpoints"`
++}
++
++type EnvVarSpec struct {
++	Name        string `json:"name"`
++	Scope       string `json:"scope"`
++	Description string `json:"description"`
++}
++
++// VersionCatalog holds the complete parsed definition for a llama.cpp version.
++type VersionCatalog struct {
++	Source        string
++	Manifest      Manifest
++	Binaries      []BinarySpec
++	Flags         []FlagSpec
++	Backends      []BackendSpec
++	Architectures []ArchSpec
++	Quantizations []QuantSpec
++	Features      FeatureSpec
++	EnvVars       []EnvVarSpec
++}
++
++// LoadIndex loads llamacpp/index.json from the first matching searchDir on disk,
++// falling back to the embedded llamacpp catalog.
++func LoadIndex(searchDirs ...string) (Index, string, error) {
++	for _, dir := range searchDirs {
++		if strings.TrimSpace(dir) == "" {
++			continue
++		}
++		candidate := filepath.Join(dir, "index.json")
++		raw, err := os.ReadFile(candidate)
++		if err == nil {
++			var idx Index
++			if err := json.Unmarshal(raw, &idx); err != nil {
++				return Index{}, "", fmt.Errorf("parse %s: %w", candidate, err)
++			}
++			return idx, dir, nil
++		}
++	}
++
++	raw, err := fs.ReadFile(llamacpp.FS, "index.json")
++	if err != nil {
++		return Index{}, "", fmt.Errorf("read embedded llamacpp/index.json: %w", err)
++	}
++	var idx Index
++	if err := json.Unmarshal(raw, &idx); err != nil {
++		return Index{}, "", fmt.Errorf("parse embedded llamacpp/index.json: %w", err)
++	}
++	return idx, "embedded:llamacpp", nil
++}
++
++// LoadVersion loads all catalog files for the requested version ID (defaulting to "current").
++// Disk directories in searchDirs take precedence over the embedded catalog so new llama.cpp
++// versions can be dropped into llamacpp/<version>/ or <vendor-dir>/llamacpp/<version>/.
++func LoadVersion(version string, searchDirs ...string) (*VersionCatalog, error) {
++	v := strings.TrimSpace(version)
++	if v == "" {
++		v = "current"
++	}
++
++	for _, dir := range searchDirs {
++		if strings.TrimSpace(dir) == "" {
++			continue
++		}
++		vDir := filepath.Join(dir, v)
++		if st, err := os.Stat(filepath.Join(vDir, "manifest.json")); err == nil && !st.IsDir() {
++			return loadFromFS(os.DirFS(vDir), vDir)
++		}
++	}
++
++	sub, err := fs.Sub(llamacpp.FS, v)
++	if err != nil {
++		return nil, fmt.Errorf("llama.cpp catalog version %q not found: %w", v, err)
++	}
++	if _, err := fs.Stat(sub, "manifest.json"); err != nil {
++		return nil, fmt.Errorf("llama.cpp catalog version %q missing manifest.json: %w", v, err)
++	}
++	return loadFromFS(sub, "embedded:llamacpp/"+v)
++}
++
++func loadFromFS(root fs.FS, source string) (*VersionCatalog, error) {
++	cat := &VersionCatalog{Source: source}
++
++	if err := readJSON(root, "manifest.json", &cat.Manifest); err != nil {
++		return nil, err
++	}
++
++	var binWrap struct {
++		Binaries []BinarySpec `json:"binaries"`
++	}
++	if err := readJSON(root, fileOrDefault(cat.Manifest.Files, "binaries", "binaries.json"), &binWrap); err != nil {
++		return nil, err
++	}
++	cat.Binaries = binWrap.Binaries
++
++	var flagWrap struct {
++		Flags []FlagSpec `json:"flags"`
++	}
++	if err := readJSON(root, fileOrDefault(cat.Manifest.Files, "flags", "flags.json"), &flagWrap); err != nil {
++		return nil, err
++	}
++	cat.Flags = flagWrap.Flags
++
++	var backendWrap struct {
++		Backends []BackendSpec `json:"backends"`
++	}
++	if err := readJSON(root, fileOrDefault(cat.Manifest.Files, "backends", "backends.json"), &backendWrap); err != nil {
++		return nil, err
++	}
++	cat.Backends = backendWrap.Backends
++
++	var archWrap struct {
++		Architectures []ArchSpec `json:"architectures"`
++	}
++	if err := readJSON(root, fileOrDefault(cat.Manifest.Files, "architectures", "architectures.json"), &archWrap); err != nil {
++		return nil, err
++	}
++	cat.Architectures = archWrap.Architectures
++
++	var quantWrap struct {
++		Quantizations []QuantSpec `json:"quantizations"`
++	}
++	if err := readJSON(root, fileOrDefault(cat.Manifest.Files, "quantizations", "quantizations.json"), &quantWrap); err != nil {
++		return nil, err
++	}
++	cat.Quantizations = quantWrap.Quantizations
++
++	if err := readJSON(root, fileOrDefault(cat.Manifest.Files, "features", "features.json"), &cat.Features); err != nil {
++		return nil, err
++	}
++
++	var envWrap struct {
++		EnvVars []EnvVarSpec `json:"env_vars"`
++	}
++	if err := readJSON(root, fileOrDefault(cat.Manifest.Files, "env_vars", "env_vars.json"), &envWrap); err != nil {
++		return nil, err
++	}
++	cat.EnvVars = envWrap.EnvVars
++
++	return cat, nil
++}
++
++func fileOrDefault(files map[string]string, key, fallback string) string {
++	if files != nil {
++		if v := strings.TrimSpace(files[key]); v != "" {
++			return v
++		}
++	}
++	return fallback
++}
++
++func readJSON(root fs.FS, name string, dst any) error {
++	raw, err := fs.ReadFile(root, name)
++	if err != nil {
++		return fmt.Errorf("read %s: %w", name, err)
++	}
++	if err := json.Unmarshal(raw, dst); err != nil {
++		return fmt.Errorf("parse %s: %w", name, err)
++	}
++	return nil
++}
++
++// FindFlag looks up a flag by long form (--ctx-size) or short form (-c).
++func (c *VersionCatalog) FindFlag(name string) (FlagSpec, bool) {
++	if c == nil {
++		return FlagSpec{}, false
++	}
++	target := strings.TrimSpace(name)
++	for _, f := range c.Flags {
++		if f.Flag == target || (f.Short != "" && f.Short == target) {
++			return f, true
++		}
++	}
++	return FlagSpec{}, false
++}
++
++// SupportsArchitecture reports whether the catalog includes a GGUF architecture ID.
++func (c *VersionCatalog) SupportsArchitecture(arch string) bool {
++	if c == nil {
++		return false
++	}
++	target := strings.ToLower(strings.TrimSpace(arch))
++	for _, a := range c.Architectures {
++		if strings.ToLower(a.ID) == target {
++			return true
++		}
++	}
++	return false
++}
++
++// Summary returns a concise single-line summary of everything supported by this version.
++func (c *VersionCatalog) Summary() string {
++	if c == nil {
++		return "catalog unavailable"
++	}
++	return fmt.Sprintf(
++		"%s (%s): %d binaries, %d flags, %d backends, %d architectures, %d quantizations, %d env vars",
++		c.Manifest.Version,
++		c.Manifest.LlamaCppBuild,
++		len(c.Binaries),
++		len(c.Flags),
++		len(c.Backends),
++		len(c.Architectures),
++		len(c.Quantizations),
++		len(c.EnvVars),
++	)
++}
++
++// ListCategories returns the sorted list of flag categories in the catalog.
++func (c *VersionCatalog) ListCategories() []string {
++	if c == nil {
++		return nil
++	}
++	seen := map[string]struct{}{}
++	for _, f := range c.Flags {
++		seen[f.Category] = struct{}{}
++	}
++	out := make([]string, 0, len(seen))
++	for k := range seen {
++		out = append(out, k)
++	}
++	sort.Strings(out)
++	return out
++}
+diff --git a/internal/catalog/catalog_test.go b/internal/catalog/catalog_test.go
+new file mode 100644
+index 0000000..6cf839b
+--- /dev/null
++++ b/internal/catalog/catalog_test.go
+@@ -0,0 +1,80 @@
++package catalog
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestLoadEmbeddedCurrentCatalog(t *testing.T) {
++	idx, source, err := LoadIndex()
++	if err != nil {
++		t.Fatalf("LoadIndex failed: %v", err)
++	}
++	if idx.DefaultVersion != "current" || len(idx.Versions) == 0 {
++		t.Fatalf("unexpected index: %+v (source=%s)", idx, source)
++	}
++
++	cat, err := LoadVersion("current")
++	if err != nil {
++		t.Fatalf("LoadVersion(current) failed: %v", err)
++	}
++	if len(cat.Binaries) < 10 {
++		t.Fatalf("expected >=10 binaries, got %d", len(cat.Binaries))
++	}
++	if len(cat.Flags) < 60 {
++		t.Fatalf("expected >=60 flags, got %d", len(cat.Flags))
++	}
++	if len(cat.Backends) < 8 {
++		t.Fatalf("expected >=8 backends, got %d", len(cat.Backends))
++	}
++	if len(cat.Architectures) < 25 {
++		t.Fatalf("expected >=25 architectures, got %d", len(cat.Architectures))
++	}
++	if len(cat.Quantizations) < 25 {
++		t.Fatalf("expected >=25 quantizations, got %d", len(cat.Quantizations))
++	}
++	if _, ok := cat.FindFlag("--spec-type"); !ok {
++		t.Fatal("expected --spec-type flag in current catalog")
++	}
++	if _, ok := cat.FindFlag("-ot"); !ok {
++		t.Fatal("expected -ot short flag in current catalog")
++	}
++	if !cat.SupportsArchitecture("inkling2") || !cat.SupportsArchitecture("qwen3moe") {
++		t.Fatal("expected inkling2 and qwen3moe architectures in catalog")
++	}
++}
++
++func TestLoadDiskOverrideCatalog(t *testing.T) {
++	tmp := t.TempDir()
++	vDir := filepath.Join(tmp, "b99999")
++	if err := os.MkdirAll(vDir, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	files := map[string]string{
++		"manifest.json":      `{"schema_version":1,"version":"b99999","llama_cpp_build":"b99999","channel":"custom","default_server_binary":"llama-server"}`,
++		"binaries.json":      `{"version":"b99999","binaries":[{"name":"llama-server","role":"server","primary":true}]}`,
++		"flags.json":         `{"version":"b99999","flags":[{"flag":"--future-flag","category":"server","type":"bool","default":"false"}]}`,
++		"backends.json":      `{"version":"b99999","backends":[{"id":"cuda","vendor":"nvidia","label":"CUDA"}]}`,
++		"architectures.json": `{"version":"b99999","architectures":[{"id":"future-arch","family":"Future"}]}`,
++		"quantizations.json": `{"version":"b99999","quantizations":[{"name":"Q4_K_M","ggml_type":12,"bpw":4.85}]}`,
++		"features.json":      `{"version":"b99999","speculative_types":["draft"]}`,
++		"env_vars.json":      `{"version":"b99999","env_vars":[{"name":"GGML_BACKEND_DIR","scope":"ggml"}]}`,
++	}
++	for name, body := range files {
++		if err := os.WriteFile(filepath.Join(vDir, name), []byte(body), 0o644); err != nil {
++			t.Fatal(err)
++		}
++	}
++
++	cat, err := LoadVersion("b99999", tmp)
++	if err != nil {
++		t.Fatalf("LoadVersion(b99999) from disk failed: %v", err)
++	}
++	if _, ok := cat.FindFlag("--future-flag"); !ok {
++		t.Fatal("expected --future-flag from custom version directory")
++	}
++	if !cat.SupportsArchitecture("future-arch") {
++		t.Fatal("expected future-arch from custom version directory")
++	}
++}
+diff --git a/internal/dirs/dirs.go b/internal/dirs/dirs.go
+new file mode 100644
+index 0000000..3f1d0e8
+--- /dev/null
++++ b/internal/dirs/dirs.go
+@@ -0,0 +1,215 @@
++package dirs
++
++import (
++	"os"
++	"path/filepath"
++	"runtime"
++	"strings"
++)
++
++// ResolveServerBinary locates llama-server using an optional --llama-dir and explicit --server path.
++// Priority:
++//  1. Explicit non-default serverPath (checked directly, or relative to llamaDir if provided)
++//  2. llama-server inside llamaDir (root, bin/, build/bin/, build/bin/Release/)
++//  3. Fallback to explicitServer or "llama-server" on PATH.
++func ResolveServerBinary(llamaDir, explicitServer string) string {
++	return ResolveBinary(llamaDir, explicitServer, "llama-server")
++}
++
++// ResolveBinary resolves any llama.cpp binary inside llamaDir with OS-aware executable suffixes.
++func ResolveBinary(llamaDir, explicitPath, defaultName string) string {
++	dir := strings.TrimSpace(llamaDir)
++	explicit := strings.TrimSpace(explicitPath)
++	def := strings.TrimSpace(defaultName)
++	if def == "" {
++		def = "llama-server"
++	}
++
++	isDefault := explicit == "" || explicit == def || explicit == def+".exe"
++	if !isDefault {
++		if filepath.IsAbs(explicit) || dir == "" {
++			return explicit
++		}
++		if fileExists(explicit) {
++			return explicit
++		}
++		relCandidate := filepath.Join(dir, explicit)
++		if fileExists(relCandidate) {
++			return relCandidate
++		}
++		return explicit
++	}
++
++	if dir != "" {
++		names := binaryNameCandidates(def)
++		subdirs := []string{"", "bin", filepath.Join("build", "bin"), filepath.Join("build", "bin", "Release")}
++		for _, sub := range subdirs {
++			for _, name := range names {
++				candidate := filepath.Join(dir, sub, name)
++				if fileExists(candidate) {
++					return candidate
++				}
++			}
++		}
++		// If binary does not exist yet (e.g. script export or offline dry-run), point inside llamaDir.
++		return filepath.Join(dir, names[0])
++	}
++
++	if explicit != "" {
++		return explicit
++	}
++	return def
++}
++
++// ResolveVendorBackendDir picks the best GGML backend plugin directory from vendorDir or llamaDir.
++func ResolveVendorBackendDir(vendorDir, llamaDir string) string {
++	vDir := strings.TrimSpace(vendorDir)
++	if vDir != "" {
++		for _, sub := range []string{"backends", "lib", ""} {
++			candidate := filepath.Join(vDir, sub)
++			if dirExists(candidate) {
++				return candidate
++			}
++		}
++		return vDir
++	}
++
++	lDir := strings.TrimSpace(llamaDir)
++	if lDir != "" {
++		for _, sub := range []string{filepath.Join("build", "bin"), "lib", ""} {
++			candidate := filepath.Join(lDir, sub)
++			if dirExists(candidate) {
++				return candidate
++			}
++		}
++	}
++	return ""
++}
++
++// CatalogSearchDirs returns ordered disk directories to search for llamacpp/ version catalogs.
++func CatalogSearchDirs(vendorDir, llamaDir string) []string {
++	var out []string
++	if v := strings.TrimSpace(vendorDir); v != "" {
++		out = append(out, filepath.Join(v, "llamacpp"))
++	}
++	if l := strings.TrimSpace(llamaDir); l != "" {
++		out = append(out, filepath.Join(l, "llamacpp"))
++	}
++	out = append(out, "llamacpp")
++	return out
++}
++
++// BuildRuntimeEnv merges LLAMARUN_LLAMA_DIR, LLAMARUN_VENDOR_DIR, GGML_BACKEND_DIR,
++// and OS-specific shared library search paths (LD_LIBRARY_PATH / DYLD_LIBRARY_PATH / PATH)
++// with any user-provided ExtraEnv entries.
++func BuildRuntimeEnv(llamaDir, vendorDir string, extraEnv []string) []string {
++	return buildRuntimeEnvForOS(runtime.GOOS, llamaDir, vendorDir, extraEnv, os.Getenv)
++}
++
++func buildRuntimeEnvForOS(goos, llamaDir, vendorDir string, extraEnv []string, getenv func(string) string) []string {
++	env := append([]string{}, extraEnv...)
++	lDir := strings.TrimSpace(llamaDir)
++	vDir := strings.TrimSpace(vendorDir)
++
++	if lDir != "" {
++		env = setOrAppendEnv(env, "LLAMARUN_LLAMA_DIR", lDir)
++	}
++	if vDir != "" {
++		env = setOrAppendEnv(env, "LLAMARUN_VENDOR_DIR", vDir)
++	}
++
++	backendDir := ResolveVendorBackendDir(vDir, lDir)
++	if backendDir != "" && !hasEnvKey(env, "GGML_BACKEND_DIR") {
++		env = append(env, "GGML_BACKEND_DIR="+backendDir)
++	}
++
++	var libDirs []string
++	if vDir != "" {
++		libDirs = append(libDirs, vDir, filepath.Join(vDir, "lib"), filepath.Join(vDir, "bin"))
++	}
++	if lDir != "" {
++		libDirs = append(libDirs, lDir, filepath.Join(lDir, "lib"), filepath.Join(lDir, "build", "bin"))
++	}
++
++	if len(libDirs) > 0 {
++		libVar := "LD_LIBRARY_PATH"
++		sep := ":"
++		switch goos {
++		case "darwin":
++			libVar = "DYLD_LIBRARY_PATH"
++		case "windows":
++			libVar = "PATH"
++			sep = ";"
++		}
++
++		deduped := dedupeStrings(libDirs)
++		existing := ""
++		if getenv != nil {
++			existing = getenv(libVar)
++		}
++		joined := strings.Join(deduped, sep)
++		if existing != "" {
++			joined = joined + sep + existing
++		}
++		env = setOrAppendEnv(env, libVar, joined)
++	}
++
++	return env
++}
++
++func binaryNameCandidates(name string) []string {
++	if runtime.GOOS == "windows" {
++		if strings.HasSuffix(strings.ToLower(name), ".exe") {
++			return []string{name}
++		}
++		return []string{name + ".exe", name}
++	}
++	return []string{name}
++}
++
++func fileExists(p string) bool {
++	st, err := os.Stat(p)
++	return err == nil && !st.IsDir()
++}
++
++func dirExists(p string) bool {
++	st, err := os.Stat(p)
++	return err == nil && st.IsDir()
++}
++
++func hasEnvKey(env []string, key string) bool {
++	prefix := key + "="
++	for _, entry := range env {
++		if strings.HasPrefix(entry, prefix) {
++			return true
++		}
++	}
++	return false
++}
++
++func setOrAppendEnv(env []string, key, value string) []string {
++	prefix := key + "="
++	for i, entry := range env {
++		if strings.HasPrefix(entry, prefix) {
++			env[i] = prefix + value
++			return env
++		}
++	}
++	return append(env, prefix+value)
++}
++
++func dedupeStrings(items []string) []string {
++	seen := make(map[string]struct{}, len(items))
++	out := make([]string, 0, len(items))
++	for _, it := range items {
++		if it == "" {
++			continue
++		}
++		if _, ok := seen[it]; ok {
++			continue
++		}
++		seen[it] = struct{}{}
++		out = append(out, it)
++	}
++	return out
++}
+diff --git a/internal/dirs/dirs_test.go b/internal/dirs/dirs_test.go
+new file mode 100644
+index 0000000..1a8ce1f
+--- /dev/null
++++ b/internal/dirs/dirs_test.go
+@@ -0,0 +1,59 @@
++package dirs
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func TestResolveServerBinaryInLlamaDir(t *testing.T) {
++	tmp := t.TempDir()
++	binDir := filepath.Join(tmp, "build", "bin")
++	if err := os.MkdirAll(binDir, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	server := filepath.Join(binDir, "llama-server")
++	if err := os.WriteFile(server, []byte("#!/bin/sh\n"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++
++	got := ResolveServerBinary(tmp, "llama-server")
++	if got != server {
++		t.Fatalf("expected %q, got %q", server, got)
++	}
++
++	explicit := "/custom/path/llama-server"
++	if gotExplicit := ResolveServerBinary(tmp, explicit); gotExplicit != explicit {
++		t.Fatalf("explicit server path should win, got %q", gotExplicit)
++	}
++}
++
++func TestBuildRuntimeEnvSetsVendorAndLlamaPaths(t *testing.T) {
++	env := buildRuntimeEnvForOS(
++		"linux",
++		"/opt/llama.cpp",
++		"/opt/vendor-cuda",
++		nil,
++		func(k string) string {
++			if k == "LD_LIBRARY_PATH" {
++				return "/usr/local/lib"
++			}
++			return ""
++		},
++	)
++
++	joined := strings.Join(env, "\n")
++	if !strings.Contains(joined, "LLAMARUN_LLAMA_DIR=/opt/llama.cpp") {
++		t.Fatalf("missing LLAMARUN_LLAMA_DIR in %s", joined)
++	}
++	if !strings.Contains(joined, "LLAMARUN_VENDOR_DIR=/opt/vendor-cuda") {
++		t.Fatalf("missing LLAMARUN_VENDOR_DIR in %s", joined)
++	}
++	if !strings.Contains(joined, "GGML_BACKEND_DIR=/opt/vendor-cuda") {
++		t.Fatalf("missing GGML_BACKEND_DIR in %s", joined)
++	}
++	if !strings.Contains(joined, "LD_LIBRARY_PATH=/opt/vendor-cuda:") || !strings.Contains(joined, ":/usr/local/lib") {
++		t.Fatalf("expected vendor dir prepended to LD_LIBRARY_PATH, got: %s", joined)
++	}
++}
+diff --git a/internal/planner/planner.go b/internal/planner/planner.go
+index 1296022..4b87042 100644
+--- a/internal/planner/planner.go
++++ b/internal/planner/planner.go
+@@ -7,6 +7,7 @@ import (
+ 	"strconv"
+ 	"strings"
+ 
++	"github.com/llamarun/llamarun/internal/dirs"
+ 	"github.com/llamarun/llamarun/internal/gguf"
+ 	"github.com/llamarun/llamarun/internal/hardware"
+ 	"github.com/llamarun/llamarun/internal/probe"
+@@ -15,6 +16,9 @@ import (
+ // Config stores every user-tunable llama-server launch parameter.
+ type Config struct {
+ 	Name            string   `json:"name"`
++	LlamaDir        string   `json:"llama_dir,omitempty"`
++	VendorDir       string   `json:"vendor_dir,omitempty"`
++	LlamaVersion    string   `json:"llama_version,omitempty"`
+ 	ServerPath      string   `json:"server_path"`
+ 	ModelPath       string   `json:"model_path"`
+ 	DraftModelPath  string   `json:"draft_model_path,omitempty"`
+@@ -32,6 +36,7 @@ type Config struct {
+ 	TopP            float64  `json:"top_p"`
+ 	TopK            int      `json:"top_k"`
+ 	MinP            float64  `json:"min_p"`
++	ExtraFlags      []string `json:"extra_flags,omitempty"`
+ 	ExtraEnv        []string `json:"extra_env,omitempty"`
+ }
+ 
+@@ -60,6 +65,18 @@ type OptionGuide struct {
+ // Guides returns human-friendly descriptions shown alongside every setting.
+ func Guides() []OptionGuide {
+ 	return []OptionGuide{
++		{
++			Key:         "llama_dir",
++			Label:       "llama.cpp Directory (--llama-dir)",
++			PlainHelp:   "Installation or build directory containing llama-server and sibling llama.cpp tools.",
++			Performance: "Automatically resolves llama-server inside root, bin/, or build/bin/ and adds its shared libraries to the runtime path.",
++		},
++		{
++			Key:         "vendor_dir",
++			Label:       "Vendor Directory (--vendor-dir)",
++			PlainHelp:   "Directory containing vendor GPU runtimes, GGML backend plugins (CUDA/ROCm/Vulkan/SYCL), and optional llamacpp/ catalog overrides.",
++			Performance: "Injects GGML_BACKEND_DIR and prepends vendor shared libraries to LD_LIBRARY_PATH / DYLD_LIBRARY_PATH / PATH.",
++		},
+ 		{
+ 			Key:         "ctx_size",
+ 			Label:       "Context Size (--ctx-size)",
+@@ -106,6 +123,7 @@ func DefaultConfig(hw hardware.Profile, info gguf.ModelInfo, caps probe.Capabili
+ 
+ 	cfg := Config{
+ 		Name:            "default",
++		LlamaVersion:    "current",
+ 		ServerPath:      "llama-server",
+ 		ModelPath:       info.FilePath,
+ 		CtxSize:         32768,
+@@ -239,7 +257,8 @@ func CalculateBudget(cfg Config, hw hardware.Profile, info gguf.ModelInfo, caps
+ 	}
+ }
+ 
+-// BuildArgs constructs the exact llama-server argument slice respecting probed binary capabilities.
++// BuildArgs constructs the exact llama-server argument slice respecting probed binary capabilities
++// and appending any catalog-backed ExtraFlags configured by the user.
+ func BuildArgs(cfg Config, budget Budget, caps probe.Capabilities) []string {
+ 	args := []string{
+ 		"--model", cfg.ModelPath,
+@@ -290,16 +309,31 @@ func BuildArgs(cfg Config, budget Budget, caps probe.Capabilities) []string {
+ 		"--min-p", strconv.FormatFloat(cfg.MinP, 'f', 1, 64),
+ 		"--port", strconv.Itoa(cfg.Port),
+ 	)
++
++	for _, extra := range cfg.ExtraFlags {
++		trimmed := strings.TrimSpace(extra)
++		if trimmed != "" {
++			args = append(args, strings.Fields(trimmed)...)
++		}
++	}
+ 	return args
+ }
+ 
+ // RenderScript exports a portable launch script (.sh on Unix, .ps1 on Windows).
+ func RenderScript(cfg Config, budget Budget, caps probe.Capabilities) string {
+ 	args := BuildArgs(cfg, budget, caps)
++	targetBin := dirs.ResolveServerBinary(cfg.LlamaDir, cfg.ServerPath)
++	envEntries := dirs.BuildRuntimeEnv(cfg.LlamaDir, cfg.VendorDir, cfg.ExtraEnv)
++
+ 	if runtime.GOOS == "windows" {
+ 		var b strings.Builder
+ 		b.WriteString("# Generated by llamarun\n")
+-		b.WriteString(fmt.Sprintf("& %q `\n", cfg.ServerPath))
++		for _, env := range envEntries {
++			if k, v, ok := strings.Cut(env, "="); ok {
++				b.WriteString(fmt.Sprintf("$env:%s = %q\n", k, v))
++			}
++		}
++		b.WriteString(fmt.Sprintf("& %q `\n", targetBin))
+ 		for i := 0; i < len(args); i++ {
+ 			sep := " `\n"
+ 			if i == len(args)-1 {
+@@ -314,10 +348,14 @@ func RenderScript(cfg Config, budget Budget, caps probe.Capabilities) string {
+ 	b.WriteString("#!/usr/bin/env bash\n")
+ 	b.WriteString("# Generated by llamarun (exec releases shell overhead)\n")
+ 	b.WriteString("set -euo pipefail\n\n")
+-	for _, env := range cfg.ExtraEnv {
+-		b.WriteString(fmt.Sprintf("export %s\n", env))
++	for _, env := range envEntries {
++		if k, v, ok := strings.Cut(env, "="); ok {
++			b.WriteString(fmt.Sprintf("export %s=%q\n", k, v))
++		} else {
++			b.WriteString(fmt.Sprintf("export %s\n", env))
++		}
+ 	}
+-	b.WriteString(fmt.Sprintf("exec %q \\\n", cfg.ServerPath))
++	b.WriteString(fmt.Sprintf("exec %q \\\n", targetBin))
+ 	for i := 0; i < len(args); i++ {
+ 		sep := " \\\n"
+ 		if i == len(args)-1 {
+diff --git a/internal/planner/planner_test.go b/internal/planner/planner_test.go
+index 231ab2a..73ed6e8 100644
+--- a/internal/planner/planner_test.go
++++ b/internal/planner/planner_test.go
+@@ -73,6 +73,7 @@ func TestBuildArgsOmitsDSparkWhenUnsupported(t *testing.T) {
+ 		BatchSize:      512,
+ 		UBatchSize:     128,
+ 		Port:           8080,
++		ExtraFlags:     []string{"--metrics", "--reasoning-format deepseek"},
+ 	}
+ 	legacyCaps := probe.Capabilities{SupportsDSpark: false}
+ 	args := BuildArgs(cfg, Budget{}, legacyCaps)
+@@ -80,6 +81,9 @@ func TestBuildArgsOmitsDSparkWhenUnsupported(t *testing.T) {
+ 	if strings.Contains(joined, "draft-dspark") {
+ 		t.Fatalf("should not include draft-dspark when binary does not support it: %s", joined)
+ 	}
++	if !strings.Contains(joined, "--metrics") || !strings.Contains(joined, "--reasoning-format deepseek") {
++		t.Fatalf("expected catalog extra flags in args: %s", joined)
++	}
+ 
+ 	mainlineCaps := probe.Capabilities{SupportsDSpark: true}
+ 	argsMain := BuildArgs(cfg, Budget{}, mainlineCaps)
+@@ -88,3 +92,27 @@ func TestBuildArgsOmitsDSparkWhenUnsupported(t *testing.T) {
+ 		t.Fatalf("expected draft-dspark when binary supports it: %s", joinedMain)
+ 	}
+ }
++
++func TestRenderScriptIncludesLlamaDirAndVendorDir(t *testing.T) {
++	cfg := Config{
++		LlamaDir:   "/opt/llama.cpp",
++		VendorDir:  "/opt/vendor-cuda",
++		ServerPath: "llama-server",
++		ModelPath:  "/models/model.gguf",
++		CtxSize:    32768,
++		Threads:    8,
++		BatchSize:  512,
++		UBatchSize: 128,
++		Port:       8080,
++	}
++	script := RenderScript(cfg, Budget{}, probe.Capabilities{})
++	if !strings.Contains(script, "LLAMARUN_LLAMA_DIR") || !strings.Contains(script, "LLAMARUN_VENDOR_DIR") {
++		t.Fatalf("expected llama_dir and vendor_dir env exports in script:\n%s", script)
++	}
++	if !strings.Contains(script, "GGML_BACKEND_DIR") {
++		t.Fatalf("expected GGML_BACKEND_DIR in script:\n%s", script)
++	}
++	if !strings.Contains(script, "llama-server") || !strings.Contains(script, "llama.cpp") {
++		t.Fatalf("expected resolved llama-server path inside llama_dir:\n%s", script)
++	}
++}
+diff --git a/internal/probe/probe.go b/internal/probe/probe.go
+index 589e3b8..fe5da9f 100644
+--- a/internal/probe/probe.go
++++ b/internal/probe/probe.go
+@@ -1,6 +1,7 @@
+ package probe
+ 
+ import (
++	"os"
+ 	"os/exec"
+ 	"strings"
+ )
+@@ -31,7 +32,16 @@ func ParseHelpOutput(helpText string) Capabilities {
+ 
+ // DetectCapabilities executes "<serverPath> --help" once and parses supported flags.
+ func DetectCapabilities(serverPath string) Capabilities {
++	return DetectCapabilitiesWithEnv(serverPath, nil)
++}
++
++// DetectCapabilitiesWithEnv executes "<serverPath> --help" with additional runtime
++// environment variables (such as LD_LIBRARY_PATH and GGML_BACKEND_DIR from --vendor-dir).
++func DetectCapabilitiesWithEnv(serverPath string, extraEnv []string) Capabilities {
+ 	cmd := exec.Command(serverPath, "--help")
++	if len(extraEnv) > 0 {
++		cmd.Env = append(os.Environ(), extraEnv...)
++	}
+ 	out, err := cmd.CombinedOutput()
+ 	if err != nil && len(out) == 0 {
+ 		// Conservative defaults compatible with modern and b12588 builds.
+diff --git a/internal/profile/profile_test.go b/internal/profile/profile_test.go
+index e07eac3..0444bef 100644
+--- a/internal/profile/profile_test.go
++++ b/internal/profile/profile_test.go
+@@ -11,7 +11,7 @@ import (
+ func TestLoadExplicitJSONProfile(t *testing.T) {
+ 	tmp := t.TempDir()
+ 	file := filepath.Join(tmp, "sample.json")
+-	content := `{"name":"sample","server_path":"./llama-server","model_path":"/m.gguf","ctx_size":32768,"kv_cache_type":"f16","gpu_looped_layers":12,"threads":8,"threads_batch":14,"batch_size":512,"ubatch_size":128,"port":8080}`
++	content := `{"name":"sample","llama_dir":"/opt/llama.cpp","vendor_dir":"/opt/vendor","llama_version":"current","server_path":"./llama-server","model_path":"/m.gguf","ctx_size":32768,"kv_cache_type":"f16","gpu_looped_layers":12,"threads":8,"threads_batch":14,"batch_size":512,"ubatch_size":128,"port":8080,"extra_flags":["--metrics"]}`
+ 	if err := os.WriteFile(file, []byte(content), 0o644); err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -22,5 +22,11 @@ func TestLoadExplicitJSONProfile(t *testing.T) {
+ 	if cfg.CtxSize != 32768 || cfg.GPULoopedLayers != 12 || cfg.Threads != 8 {
+ 		t.Fatalf("unexpected loaded config: %+v", cfg)
+ 	}
++	if cfg.LlamaDir != "/opt/llama.cpp" || cfg.VendorDir != "/opt/vendor" || cfg.LlamaVersion != "current" {
++		t.Fatalf("expected llama_dir, vendor_dir, and llama_version preserved, got %+v", cfg)
++	}
++	if len(cfg.ExtraFlags) != 1 || cfg.ExtraFlags[0] != "--metrics" {
++		t.Fatalf("expected extra_flags preserved, got %+v", cfg.ExtraFlags)
++	}
+ 	_ = planner.Config{}
+ }
+diff --git a/internal/tui/tui.go b/internal/tui/tui.go
+index 470feb7..775837e 100644
+--- a/internal/tui/tui.go
++++ b/internal/tui/tui.go
+@@ -12,6 +12,8 @@ import (
+ 	"time"
+ 
+ 	"github.com/llamarun/llamarun/internal/advisor"
++	"github.com/llamarun/llamarun/internal/catalog"
++	"github.com/llamarun/llamarun/internal/dirs"
+ 	"github.com/llamarun/llamarun/internal/gguf"
+ 	"github.com/llamarun/llamarun/internal/hardware"
+ 	"github.com/llamarun/llamarun/internal/oom"
+@@ -27,17 +29,19 @@ type App struct {
+ 	caps   probe.Capabilities
+ 	cfg    planner.Config
+ 	advCfg advisor.Config
++	cat    *catalog.VersionCatalog
+ 	reader *bufio.Reader
+ }
+ 
+ // New initializes the interactive launcher UI.
+-func New(hw hardware.Profile, info gguf.ModelInfo, caps probe.Capabilities, cfg planner.Config, advCfg advisor.Config) *App {
++func New(hw hardware.Profile, info gguf.ModelInfo, caps probe.Capabilities, cfg planner.Config, advCfg advisor.Config, cat *catalog.VersionCatalog) *App {
+ 	return &App{
+ 		hw:     hw,
+ 		info:   info,
+ 		caps:   caps,
+ 		cfg:    cfg,
+ 		advCfg: advCfg,
++		cat:    cat,
+ 		reader: bufio.NewReader(os.Stdin),
+ 	}
+ }
+@@ -48,7 +52,7 @@ func (a *App) Run() (planner.Config, bool, error) {
+ 		budget := planner.CalculateBudget(a.cfg, a.hw, a.info, a.caps)
+ 		a.render(budget)
+ 
+-		fmt.Print("\nSelect [1-7, t=Test OOM, a=AI Advisor, s=Save, e=Export, l=Launch & Release Memory, q=Quit]: ")
++		fmt.Print("\nSelect [1-10, c=Catalog, t=Test OOM, a=AI Advisor, s=Save, e=Export, l=Launch & Release Memory, q=Quit]: ")
+ 		line, err := a.reader.ReadString('\n')
+ 		if err != nil {
+ 			return a.cfg, false, err
+@@ -73,6 +77,18 @@ func (a *App) Run() (planner.Config, bool, error) {
+ 			a.cfg.Threads = a.promptInt("Generation CPU threads (--threads)", a.cfg.Threads)
+ 		case "7":
+ 			a.cfg.DraftModelPath = a.promptString("Optional DSpark draft GGUF path (blank to disable)", a.cfg.DraftModelPath)
++		case "8":
++			a.cfg.LlamaDir = a.promptStringAllowClear("llama.cpp directory (--llama-dir, '-' to clear)", a.cfg.LlamaDir)
++			a.cfg.ServerPath = dirs.ResolveServerBinary(a.cfg.LlamaDir, "llama-server")
++			a.reloadCatalogAndCaps()
++		case "9":
++			a.cfg.VendorDir = a.promptStringAllowClear("Vendor directory (--vendor-dir, '-' to clear)", a.cfg.VendorDir)
++			a.reloadCatalogAndCaps()
++		case "10":
++			a.cfg.LlamaVersion = a.promptString("llama.cpp catalog version under llamacpp/", a.cfg.LlamaVersion)
++			a.reloadCatalogAndCaps()
++		case "c":
++			a.browseCatalog()
+ 		case "t":
+ 			a.testAndAutoAdjust(budget)
+ 		case "a":
+@@ -102,13 +118,59 @@ func (a *App) Run() (planner.Config, bool, error) {
+ 	}
+ }
+ 
++func (a *App) reloadCatalogAndCaps() {
++	searchDirs := dirs.CatalogSearchDirs(a.cfg.VendorDir, a.cfg.LlamaDir)
++	if loaded, err := catalog.LoadVersion(a.cfg.LlamaVersion, searchDirs...); err == nil {
++		a.cat = loaded
++	}
++	targetBin := dirs.ResolveServerBinary(a.cfg.LlamaDir, a.cfg.ServerPath)
++	runtimeEnv := dirs.BuildRuntimeEnv(a.cfg.LlamaDir, a.cfg.VendorDir, a.cfg.ExtraEnv)
++	a.caps = probe.DetectCapabilitiesWithEnv(targetBin, runtimeEnv)
++}
++
++func (a *App) browseCatalog() {
++	if a.cat == nil {
++		fmt.Println("\nNo llama.cpp catalog loaded.")
++		a.waitEnter()
++		return
++	}
++	fmt.Printf("\n=== llama.cpp Catalog: %s ===\n", a.cat.Summary())
++	fmt.Printf("Source: %s\n", a.cat.Source)
++	fmt.Printf("Categories: %s\n", strings.Join(a.cat.ListCategories(), ", "))
++	filter := strings.ToLower(a.promptStringAllowClear("Filter flags by category/keyword (blank for all)", ""))
++	fmt.Println("")
++	count := 0
++	for _, f := range a.cat.Flags {
++		if filter != "" &&
++			!strings.Contains(strings.ToLower(f.Flag), filter) &&
++			!strings.Contains(strings.ToLower(f.Category), filter) &&
++			!strings.Contains(strings.ToLower(f.Description), filter) {
++			continue
++		}
++		fmt.Printf("  %-26s [%-11s] %s\n", f.Flag, f.Category, f.Description)
++		count++
++	}
++	fmt.Printf("\nDisplayed %d matching flag(s).\n", count)
++	fmt.Print("Append extra flag to launch command (blank to skip, '-' to clear all): ")
++	if line, err := a.reader.ReadString('\n'); err == nil {
++		trimmed := strings.TrimSpace(line)
++		if trimmed == "-" {
++			a.cfg.ExtraFlags = nil
++		} else if trimmed != "" {
++			a.cfg.ExtraFlags = append(a.cfg.ExtraFlags, trimmed)
++		}
++	}
++	a.waitEnter()
++}
++
+ func (a *App) testAndAutoAdjust(b planner.Budget) {
+ 	fmt.Println("\nRunning short load probe (12s timeout) to detect VRAM OOM before handoff...")
+ 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+ 	defer cancel()
+ 	args := planner.BuildArgs(a.cfg, b, a.caps)
+-	cmd := exec.CommandContext(ctx, a.cfg.ServerPath, args...)
+-	cmd.Env = append(os.Environ(), a.cfg.ExtraEnv...)
++	targetBin := dirs.ResolveServerBinary(a.cfg.LlamaDir, a.cfg.ServerPath)
++	cmd := exec.CommandContext(ctx, targetBin, args...)
++	cmd.Env = append(os.Environ(), dirs.BuildRuntimeEnv(a.cfg.LlamaDir, a.cfg.VendorDir, a.cfg.ExtraEnv)...)
+ 	var stderr bytes.Buffer
+ 	cmd.Stderr = &stderr
+ 	_ = cmd.Run()
+@@ -140,6 +202,9 @@ func (a *App) render(b planner.Budget) {
+ 		a.hw.GPUName, a.hw.GPUVRAMMiB, a.hw.SystemRAMMiB, a.hw.CPUThreads, a.hw.PCoreCount)
+ 	fmt.Printf("  Model    : %s (arch=%s, MoE=%v, looped=%v)\n",
+ 		a.info.FileName, a.info.Architecture, a.info.IsMoE, a.info.HasLoopedLayers)
++	if a.cat != nil {
++		fmt.Printf("  Catalog  : %s\n", a.cat.Summary())
++	}
+ 	fmt.Println("--------------------------------------------------------------------------------")
+ 
+ 	// Visual VRAM bar
+@@ -160,15 +225,19 @@ func (a *App) render(b planner.Budget) {
+ 	fmt.Printf("       Base: %d MiB | GPU Layers: %d MiB | KV: %d MiB | Compute: %d MiB | Est: %.1f tok/s\n",
+ 		b.BaseAndAttnMiB, b.GPULayersMiB, b.KVCacheMiB, b.ComputeBufferMiB, b.EstTokPerSec)
+ 	fmt.Println("--------------------------------------------------------------------------------")
+-	fmt.Printf("  [1] Model Path        : %s\n", a.cfg.ModelPath)
+-	fmt.Printf("  [2] Context Size      : %d  (32K fastest on 8 GB; 100K pairs best with q8_0 KV)\n", a.cfg.CtxSize)
+-	fmt.Printf("  [3] KV Cache Type     : %s  (f16=lossless/fast prefill, q8_0=half VRAM, q4_0=lossy)\n", a.cfg.KVCacheType)
+-	fmt.Printf("  [4] GPU Looped Layers : %d/12 (keeps 3x looped middle layers on GPU via -ot)\n", a.cfg.GPULoopedLayers)
+-	fmt.Printf("  [5] Micro-Batch (-ub) : %d  (halving cuts CUDA compute buffer ~2x)\n", a.cfg.UBatchSize)
+-	fmt.Printf("  [6] CPU Threads (-t)  : %d  (match P-cores to avoid E-core stalls)\n", a.cfg.Threads)
+-	fmt.Printf("  [7] DSpark Draft GGUF : %s\n", displayOrNone(a.cfg.DraftModelPath))
++	fmt.Printf("  [1]  Model Path        : %s\n", a.cfg.ModelPath)
++	fmt.Printf("  [2]  Context Size      : %d  (32K fastest on 8 GB; 100K pairs best with q8_0 KV)\n", a.cfg.CtxSize)
++	fmt.Printf("  [3]  KV Cache Type     : %s  (f16=lossless/fast prefill, q8_0=half VRAM, q4_0=lossy)\n", a.cfg.KVCacheType)
++	fmt.Printf("  [4]  GPU Looped Layers : %d/12 (keeps 3x looped middle layers on GPU via -ot)\n", a.cfg.GPULoopedLayers)
++	fmt.Printf("  [5]  Micro-Batch (-ub) : %d  (halving cuts CUDA compute buffer ~2x)\n", a.cfg.UBatchSize)
++	fmt.Printf("  [6]  CPU Threads (-t)  : %d  (match P-cores to avoid E-core stalls)\n", a.cfg.Threads)
++	fmt.Printf("  [7]  DSpark Draft GGUF : %s\n", displayOrNone(a.cfg.DraftModelPath))
++	fmt.Printf("  [8]  Llama Directory   : %s\n", displayOrAuto(a.cfg.LlamaDir))
++	fmt.Printf("  [9]  Vendor Directory  : %s\n", displayOrAuto(a.cfg.VendorDir))
++	fmt.Printf("  [10] Catalog Version   : %s\n", displayOrAuto(a.cfg.LlamaVersion))
+ 	fmt.Println("--------------------------------------------------------------------------------")
+-	fmt.Printf("  Generated Command:\n  %s %s\n", a.cfg.ServerPath, strings.Join(planner.BuildArgs(a.cfg, b, a.caps), " "))
++	targetBin := dirs.ResolveServerBinary(a.cfg.LlamaDir, a.cfg.ServerPath)
++	fmt.Printf("  Generated Command:\n  %s %s\n", targetBin, strings.Join(planner.BuildArgs(a.cfg, b, a.caps), " "))
+ }
+ 
+ func (a *App) runAdvisor(b planner.Budget) {
+@@ -211,6 +280,22 @@ func (a *App) promptString(label, current string) string {
+ 	return trimmed
+ }
+ 
++func (a *App) promptStringAllowClear(label, current string) string {
++	fmt.Printf("%s [%s]: ", label, current)
++	line, err := a.reader.ReadString('\n')
++	if err != nil {
++		return current
++	}
++	trimmed := strings.TrimSpace(line)
++	if trimmed == "" {
++		return current
++	}
++	if trimmed == "-" {
++		return ""
++	}
++	return trimmed
++}
++
+ func (a *App) promptInt(label string, current int) int {
+ 	raw := a.promptString(label, strconv.Itoa(current))
+ 	v, err := strconv.Atoi(raw)
+@@ -231,3 +316,10 @@ func displayOrNone(s string) string {
+ 	}
+ 	return s
+ }
++
++func displayOrAuto(s string) string {
++	if strings.TrimSpace(s) == "" {
++		return "(auto / PATH)"
++	}
++	return s
++}
+diff --git a/llamacpp/README.md b/llamacpp/README.md
+new file mode 100644
+index 0000000..3b7ad8a
+--- /dev/null
++++ b/llamacpp/README.md
+@@ -0,0 +1,27 @@
++# llama.cpp Version Catalog (`llamacpp/`)
++
++This directory lists **every** binary, CLI flag, compute backend, model architecture, quantization type, feature, and environment variable supported by each `llama.cpp` version so `llamarun` stays 100% compatible across releases without hardcoding outdated flags.
++
++## Layout
++
++```text
++llamacpp/
++├── index.json                 # Registry of all supported llama.cpp versions & default pointer
++├── fs.go                      # Go embed.FS wiring so standalone binaries include the catalog
++└── current/                   # Complete definition files for the current llama.cpp version
++    ├── manifest.json          # Release metadata, schema version, and file index
++    ├── binaries.json          # Every llama.cpp binary (llama-server, llama-cli, llama-bench, ...)
++    ├── flags.json             # Complete llama-server & common CLI flags with types & defaults
++    ├── backends.json          # All GGML compute backends & vendor library conventions
++    ├── architectures.json     # All supported GGUF model architectures (dense, MoE, looped, SSM)
++    ├── quantizations.json     # All GGML quantization types, IDs, BPW, and KV cache support
++    ├── features.json          # Speculative decoding, flash-attn, RoPE, reasoning, and HTTP APIs
++    └── env_vars.json          # All LLAMA_ARG_*, GGML_*, and vendor GPU environment variables
++```
++
++## Adding a New `llama.cpp` Version
++
++1. Copy `llamacpp/current/` to `llamacpp/<version>/` (for example `llamacpp/b13000/`).
++2. Update the JSON files inside `llamacpp/<version>/` with any newly added flags, architectures, backends, or quantizations.
++3. Add the version entry to `llamacpp/index.json` (or place an override directory inside `<vendor-dir>/llamacpp/<version>/` to load it at runtime without rebuilding `llamarun`).
++4. Run `llamarun --llama-version <version> --list-catalog` to inspect everything loaded.
+diff --git a/llamacpp/current/architectures.json b/llamacpp/current/architectures.json
+new file mode 100644
+index 0000000..acdedae
+--- /dev/null
++++ b/llamacpp/current/architectures.json
+@@ -0,0 +1,47 @@
++{
++  "version": "current",
++  "architectures": [
++    { "id": "llama", "family": "Llama / Mistral / Yi / SmolLM", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "llama4", "family": "Llama 4 Scout / Maverick", "moe": true, "looped": false, "hybrid_ssm": false },
++    { "id": "mistral3", "family": "Mistral Small 3 / Devstral / Magistral", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "qwen2", "family": "Qwen 2 / 2.5 Dense", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "qwen2moe", "family": "Qwen 2 / 2.5 MoE", "moe": true, "looped": false, "hybrid_ssm": false },
++    { "id": "qwen2vl", "family": "Qwen 2 / 2.5 VL Multimodal", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "qwen3", "family": "Qwen 3 Dense", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "qwen3moe", "family": "Qwen 3 MoE", "moe": true, "looped": false, "hybrid_ssm": false },
++    { "id": "qwen3next", "family": "Qwen 3 Next Hybrid Attention / MoE", "moe": true, "looped": false, "hybrid_ssm": true },
++    { "id": "deepseek", "family": "DeepSeek v1", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "deepseek2", "family": "DeepSeek V2 / V3 / R1 (MLA + MoE)", "moe": true, "looped": false, "hybrid_ssm": false },
++    { "id": "gemma", "family": "Gemma 1", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "gemma2", "family": "Gemma 2 (Sliding Window + Softcap)", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "gemma3", "family": "Gemma 3 (Multimodal + 5:1 Local/Global)", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "gemma3n", "family": "Gemma 3n (PLE / MatFormer)", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "gpt-oss", "family": "GPT-OSS MoE (MXFP4)", "moe": true, "looped": false, "hybrid_ssm": false },
++    { "id": "inkling2", "family": "Inkling 2 Mini (Looped MoE 6..17 x3)", "moe": true, "looped": true, "hybrid_ssm": false },
++    { "id": "phi2", "family": "Phi-2", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "phi3", "family": "Phi-3 / Phi-4", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "phimoe", "family": "Phi-3.5 MoE", "moe": true, "looped": false, "hybrid_ssm": false },
++    { "id": "command-r", "family": "Cohere Command R / R+", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "cohere2", "family": "Cohere Command A", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "glm4", "family": "GLM-4 / GLM-4.5", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "glm4moe", "family": "GLM-4.5 / Air MoE", "moe": true, "looped": false, "hybrid_ssm": false },
++    { "id": "granite", "family": "IBM Granite 3 Dense", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "granitemoe", "family": "IBM Granite 3 MoE", "moe": true, "looped": false, "hybrid_ssm": false },
++    { "id": "granitehybrid", "family": "IBM Granite 4 Hybrid Mamba2+MoE", "moe": true, "looped": false, "hybrid_ssm": true },
++    { "id": "minimax", "family": "MiniMax-01 / M1", "moe": true, "looped": false, "hybrid_ssm": true },
++    { "id": "nemotron", "family": "NVIDIA Nemotron / Nemotron-H", "moe": false, "looped": false, "hybrid_ssm": true },
++    { "id": "olmo2", "family": "AI2 OLMo 2", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "olmoe", "family": "AI2 OLMoE", "moe": true, "looped": false, "hybrid_ssm": false },
++    { "id": "starcoder2", "family": "StarCoder2", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "internlm2", "family": "InternLM 2 / 2.5", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "mamba", "family": "Mamba 1 SSM", "moe": false, "looped": false, "hybrid_ssm": true },
++    { "id": "mamba2", "family": "Mamba 2 / Jamba Hybrid", "moe": false, "looped": false, "hybrid_ssm": true },
++    { "id": "rwkv6", "family": "RWKV v6 Finch", "moe": false, "looped": false, "hybrid_ssm": true },
++    { "id": "rwkv7", "family": "RWKV v7 Goose", "moe": false, "looped": false, "hybrid_ssm": true },
++    { "id": "falcon", "family": "Falcon / Falcon-H1", "moe": false, "looped": false, "hybrid_ssm": true },
++    { "id": "baichuan", "family": "Baichuan 2", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "bert", "family": "BERT / Nomic / BGE Embeddings", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "t5", "family": "T5 Encoder-Decoder", "moe": false, "looped": false, "hybrid_ssm": false },
++    { "id": "whisper", "family": "Audio / Speech Encoders", "moe": false, "looped": false, "hybrid_ssm": false }
++  ]
++}
+diff --git a/llamacpp/current/backends.json b/llamacpp/current/backends.json
+new file mode 100644
+index 0000000..8a9ee25
+--- /dev/null
++++ b/llamacpp/current/backends.json
+@@ -0,0 +1,126 @@
++{
++  "version": "current",
++  "backends": [
++    {
++      "id": "cuda",
++      "vendor": "nvidia",
++      "label": "NVIDIA CUDA",
++      "os": ["linux", "windows"],
++      "plugin_pattern": "libggml-cuda.* / ggml-cuda.dll",
++      "vendor_subdir": "cuda",
++      "env_vars": ["CUDA_VISIBLE_DEVICES", "GGML_CUDA_FORCE_MMQ", "GGML_CUDA_NO_PEER_COPY", "GGML_CUDA_ENABLE_UNIFIED_MEMORY"],
++      "supports_flash_attn": true,
++      "supports_kv_quant": true
++    },
++    {
++      "id": "rocm",
++      "vendor": "amd",
++      "label": "AMD ROCm / HIP",
++      "os": ["linux", "windows"],
++      "plugin_pattern": "libggml-hip.* / ggml-hip.dll",
++      "vendor_subdir": "rocm",
++      "env_vars": ["HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HSA_OVERRIDE_GFX_VERSION"],
++      "supports_flash_attn": true,
++      "supports_kv_quant": true
++    },
++    {
++      "id": "vulkan",
++      "vendor": "khronos",
++      "label": "Vulkan (Cross-Vendor GPU)",
++      "os": ["linux", "windows", "macos"],
++      "plugin_pattern": "libggml-vulkan.* / ggml-vulkan.dll",
++      "vendor_subdir": "vulkan",
++      "env_vars": ["GGML_VK_VISIBLE_DEVICES", "GGML_VK_DISABLE_F16", "GGML_VK_FORCE_MAX_ALLOCATION_SIZE"],
++      "supports_flash_attn": true,
++      "supports_kv_quant": true
++    },
++    {
++      "id": "metal",
++      "vendor": "apple",
++      "label": "Apple Metal (Unified Memory)",
++      "os": ["macos"],
++      "plugin_pattern": "libggml-metal.dylib",
++      "vendor_subdir": "metal",
++      "env_vars": ["GGML_METAL_NDEBUG", "GGML_METAL_PATH_RESOURCES", "GGML_METAL_LOG_LEVEL"],
++      "supports_flash_attn": true,
++      "supports_kv_quant": true
++    },
++    {
++      "id": "sycl",
++      "vendor": "intel",
++      "label": "Intel oneAPI SYCL",
++      "os": ["linux", "windows"],
++      "plugin_pattern": "libggml-sycl.* / ggml-sycl.dll",
++      "vendor_subdir": "sycl",
++      "env_vars": ["ONEAPI_DEVICE_SELECTOR", "GGML_SYCL_F16", "ZES_ENABLE_SYSMAN"],
++      "supports_flash_attn": true,
++      "supports_kv_quant": true
++    },
++    {
++      "id": "opencl",
++      "vendor": "khronos",
++      "label": "OpenCL (Adreno / Mobile / Legacy GPU)",
++      "os": ["linux", "windows", "android"],
++      "plugin_pattern": "libggml-opencl.*",
++      "vendor_subdir": "opencl",
++      "env_vars": ["GGML_OPENCL_PLATFORM", "GGML_OPENCL_DEVICE"],
++      "supports_flash_attn": false,
++      "supports_kv_quant": false
++    },
++    {
++      "id": "cann",
++      "vendor": "huawei",
++      "label": "Huawei Ascend CANN",
++      "os": ["linux"],
++      "plugin_pattern": "libggml-cann.so",
++      "vendor_subdir": "cann",
++      "env_vars": ["ASCEND_RT_VISIBLE_DEVICES"],
++      "supports_flash_attn": true,
++      "supports_kv_quant": true
++    },
++    {
++      "id": "musa",
++      "vendor": "moorethreads",
++      "label": "Moore Threads MUSA",
++      "os": ["linux"],
++      "plugin_pattern": "libggml-musa.so",
++      "vendor_subdir": "musa",
++      "env_vars": ["MUSA_VISIBLE_DEVICES"],
++      "supports_flash_attn": true,
++      "supports_kv_quant": true
++    },
++    {
++      "id": "rpc",
++      "vendor": "ggml",
++      "label": "GGML RPC Distributed Backend",
++      "os": ["linux", "windows", "macos"],
++      "plugin_pattern": "libggml-rpc.* / ggml-rpc.dll",
++      "vendor_subdir": "rpc",
++      "env_vars": ["GGML_RPC_CACHE_DIR"],
++      "supports_flash_attn": true,
++      "supports_kv_quant": true
++    },
++    {
++      "id": "blas",
++      "vendor": "blas",
++      "label": "OpenBLAS / Accelerate / MKL Prompt BLAS",
++      "os": ["linux", "windows", "macos"],
++      "plugin_pattern": "libggml-blas.* / ggml-blas.dll",
++      "vendor_subdir": "blas",
++      "env_vars": ["OPENBLAS_NUM_THREADS"],
++      "supports_flash_attn": false,
++      "supports_kv_quant": false
++    },
++    {
++      "id": "cpu",
++      "vendor": "ggml",
++      "label": "CPU SIMD (AVX2 / AVX-512 / AMX / NEON / SVE)",
++      "os": ["linux", "windows", "macos"],
++      "plugin_pattern": "libggml-cpu-* / ggml-cpu-*.dll",
++      "vendor_subdir": "cpu",
++      "env_vars": ["GGML_BACKEND_DIR", "GGML_CPU_AARCH64"],
++      "supports_flash_attn": true,
++      "supports_kv_quant": true
++    }
++  ]
++}
+diff --git a/llamacpp/current/binaries.json b/llamacpp/current/binaries.json
+new file mode 100644
+index 0000000..166c24b
+--- /dev/null
++++ b/llamacpp/current/binaries.json
+@@ -0,0 +1,107 @@
++{
++  "version": "current",
++  "binaries": [
++    {
++      "name": "llama-server",
++      "role": "server",
++      "primary": true,
++      "description": "OpenAI- and Anthropic-compatible HTTP inference server with web UI, continuous batching, slots, embeddings, reranking, and LoRA hot-swapping."
++    },
++    {
++      "name": "llama-cli",
++      "role": "cli",
++      "primary": false,
++      "description": "Interactive and single-turn command-line text generation runner."
++    },
++    {
++      "name": "llama-bench",
++      "role": "benchmark",
++      "primary": false,
++      "description": "Prompt processing (pp) and token generation (tg) throughput benchmarking tool."
++    },
++    {
++      "name": "llama-quantize",
++      "role": "conversion",
++      "primary": false,
++      "description": "Quantizes F16/BF16/F32 GGUF models to Q/IQ/TQ/MXFP4 formats with optional importance matrix."
++    },
++    {
++      "name": "llama-imatrix",
++      "role": "conversion",
++      "primary": false,
++      "description": "Computes calibration importance matrices to minimize quality loss in low-bit quantizations."
++    },
++    {
++      "name": "llama-perplexity",
++      "role": "evaluation",
++      "primary": false,
++      "description": "Measures perplexity (PPL), KL-divergence (KLD), and HellaSwag/MMLU accuracy on GGUF models."
++    },
++    {
++      "name": "llama-mtmd-cli",
++      "role": "multimodal",
++      "primary": false,
++      "description": "Multimodal vision and audio CLI using mmproj GGUF projectors."
++    },
++    {
++      "name": "llama-rpc-server",
++      "role": "distributed",
++      "primary": false,
++      "description": "Remote GGML backend worker daemon for distributed multi-host GPU/CPU tensor execution."
++    },
++    {
++      "name": "llama-gguf-split",
++      "role": "utility",
++      "primary": false,
++      "description": "Splits large GGUF models into shards or merges sharded GGUFs into a single file."
++    },
++    {
++      "name": "llama-run",
++      "role": "cli",
++      "primary": false,
++      "description": "One-command runner that resolves local or Hugging Face GGUF models."
++    },
++    {
++      "name": "llama-embedding",
++      "role": "embeddings",
++      "primary": false,
++      "description": "Batch vector embedding extractor supporting mean, cls, last, and rank pooling."
++    },
++    {
++      "name": "llama-tokenize",
++      "role": "utility",
++      "primary": false,
++      "description": "Tokenizes or detokenizes text using a GGUF model's exact vocabulary."
++    },
++    {
++      "name": "llama-tts",
++      "role": "audio",
++      "primary": false,
++      "description": "Text-to-speech synthesis pipeline using OuteTTS/codec GGUF models."
++    },
++    {
++      "name": "llama-cvector-generator",
++      "role": "steering",
++      "primary": false,
++      "description": "Generates activation steering control vectors from positive/negative prompt pairs."
++    },
++    {
++      "name": "llama-export-lora",
++      "role": "conversion",
++      "primary": false,
++      "description": "Merges one or more LoRA adapters into a standalone GGUF model."
++    },
++    {
++      "name": "llama-batched-bench",
++      "role": "benchmark",
++      "primary": false,
++      "description": "Benchmarks parallel multi-slot KV cache and batch throughput."
++    },
++    {
++      "name": "llama-sweep-bench",
++      "role": "benchmark",
++      "primary": false,
++      "description": "Sweeps prompt and context depths to profile memory bandwidth and prefill scaling."
++    }
++  ]
++}
+diff --git a/llamacpp/current/env_vars.json b/llamacpp/current/env_vars.json
+new file mode 100644
+index 0000000..0f6b80d
+--- /dev/null
++++ b/llamacpp/current/env_vars.json
+@@ -0,0 +1,23 @@
++{
++  "version": "current",
++  "env_vars": [
++    { "name": "LLAMARUN_LLAMA_DIR", "scope": "llamarun", "description": "Directory containing llama.cpp binaries (llama-server, llama-cli, etc.)." },
++    { "name": "LLAMARUN_VENDOR_DIR", "scope": "llamarun", "description": "Directory containing vendor libraries, GGML backend plugins, and optional llamacpp/ catalog overrides." },
++    { "name": "LLAMARUN_LLAMA_VERSION", "scope": "llamarun", "description": "Selected catalog version directory under llamacpp/ (default: current)." },
++    { "name": "GGML_BACKEND_DIR", "scope": "ggml", "description": "Directory scanned by GGML dynamic backend loader for libggml-*.so / ggml-*.dll plugins." },
++    { "name": "LLAMA_ARG_MODEL", "scope": "llama.cpp", "description": "Default --model path." },
++    { "name": "LLAMA_ARG_CTX_SIZE", "scope": "llama.cpp", "description": "Default --ctx-size." },
++    { "name": "LLAMA_ARG_N_GPU_LAYERS", "scope": "llama.cpp", "description": "Default --n-gpu-layers." },
++    { "name": "LLAMA_ARG_FLASH_ATTN", "scope": "llama.cpp", "description": "Default --flash-attn mode." },
++    { "name": "LLAMA_ARG_THREADS", "scope": "llama.cpp", "description": "Default --threads count." },
++    { "name": "LLAMA_ARG_THREADS_BATCH", "scope": "llama.cpp", "description": "Default --threads-batch count." },
++    { "name": "LLAMA_ARG_HOST", "scope": "llama.cpp", "description": "Default HTTP bind host." },
++    { "name": "LLAMA_ARG_PORT", "scope": "llama.cpp", "description": "Default HTTP bind port." },
++    { "name": "LLAMA_ARG_API_KEY", "scope": "llama.cpp", "description": "Default Bearer API key." },
++    { "name": "LLAMA_CACHE", "scope": "llama.cpp", "description": "Local download cache directory for Hugging Face GGUF models." },
++    { "name": "CUDA_VISIBLE_DEVICES", "scope": "vendor:nvidia", "description": "Restrict visible NVIDIA CUDA GPUs." },
++    { "name": "HIP_VISIBLE_DEVICES", "scope": "vendor:amd", "description": "Restrict visible AMD ROCm/HIP GPUs." },
++    { "name": "GGML_VK_VISIBLE_DEVICES", "scope": "vendor:vulkan", "description": "Restrict visible Vulkan GPUs." },
++    { "name": "ONEAPI_DEVICE_SELECTOR", "scope": "vendor:intel", "description": "Select Intel SYCL GPU/NPU devices." }
++  ]
++}
+diff --git a/llamacpp/current/features.json b/llamacpp/current/features.json
+new file mode 100644
+index 0000000..fa92bea
+--- /dev/null
++++ b/llamacpp/current/features.json
+@@ -0,0 +1,27 @@
++{
++  "version": "current",
++  "speculative_types": ["none", "draft", "draft-dspark", "ngram-cache", "ngram-simple", "eagle3"],
++  "flash_attn_modes": ["auto", "on", "off"],
++  "split_modes": ["none", "layer", "row"],
++  "pooling_types": ["none", "mean", "cls", "last", "rank"],
++  "rope_scaling_types": ["none", "linear", "yarn"],
++  "reasoning_formats": ["none", "deepseek", "deepseek-legacy", "auto"],
++  "kv_cache_types": ["f32", "f16", "bf16", "q8_0", "q5_1", "q5_0", "q4_1", "q4_0", "iq4_nl"],
++  "http_endpoints": [
++    "/health",
++    "/props",
++    "/slots",
++    "/metrics",
++    "/tokenize",
++    "/detokenize",
++    "/completion",
++    "/infill",
++    "/lora-adapters",
++    "/v1/models",
++    "/v1/chat/completions",
++    "/v1/completions",
++    "/v1/embeddings",
++    "/v1/rerank",
++    "/v1/messages"
++  ]
++}
+diff --git a/llamacpp/current/flags.json b/llamacpp/current/flags.json
+new file mode 100644
+index 0000000..588416a
+--- /dev/null
++++ b/llamacpp/current/flags.json
+@@ -0,0 +1,116 @@
++{
++  "version": "current",
++  "flags": [
++    { "flag": "--model", "short": "-m", "category": "model", "type": "path", "default": "", "description": "Path to primary GGUF model file." },
++    { "flag": "--model-url", "short": "-mu", "category": "model", "type": "string", "default": "", "description": "Direct URL to download GGUF model." },
++    { "flag": "--hf-repo", "short": "-hf", "category": "model", "type": "string", "default": "", "description": "Hugging Face repository ID (user/model[:quant])." },
++    { "flag": "--hf-file", "short": "-hff", "category": "model", "type": "string", "default": "", "description": "Specific GGUF filename inside Hugging Face repository." },
++    { "flag": "--hf-token", "short": "-hft", "category": "model", "type": "string", "default": "", "description": "Hugging Face access token for gated repositories." },
++    { "flag": "--alias", "short": "-a", "category": "model", "type": "string", "default": "", "description": "Model alias exposed via /v1/models." },
++    { "flag": "--mmproj", "short": "", "category": "multimodal", "type": "path", "default": "", "description": "Path to multimodal projector GGUF (vision/audio)." },
++    { "flag": "--no-mmproj", "short": "", "category": "multimodal", "type": "bool", "default": "false", "description": "Disable loading a multimodal projector even if bundled." },
++    { "flag": "--no-mmproj-offload", "short": "", "category": "multimodal", "type": "bool", "default": "false", "description": "Keep multimodal projector weights on CPU instead of GPU." },
++    { "flag": "--check-tensors", "short": "", "category": "model", "type": "bool", "default": "false", "description": "Validate tensor data integrity on load." },
++    { "flag": "--override-kv", "short": "", "category": "model", "type": "string", "default": "", "description": "Override GGUF metadata key=type:value pairs." },
++    { "flag": "--load-mode", "short": "", "category": "model", "type": "enum", "default": "auto", "values": ["auto", "mmap", "none"], "description": "Weight loading strategy (none avoids mmap page-cache stalls on low-RAM hosts)." },
++    { "flag": "--no-mmap", "short": "", "category": "model", "type": "bool", "default": "false", "description": "Do not memory-map model weights." },
++    { "flag": "--mlock", "short": "", "category": "model", "type": "bool", "default": "false", "description": "Lock model weights in RAM to prevent OS swapping." },
++    { "flag": "--direct-io", "short": "-dio", "category": "model", "type": "bool", "default": "false", "description": "Use O_DIRECT when reading model files." },
++
++    { "flag": "--n-gpu-layers", "short": "-ngl", "category": "gpu", "type": "string", "default": "auto", "description": "Number of layers to offload to GPU (integer, auto, or all/99)." },
++    { "flag": "--fit", "short": "-fit", "category": "gpu", "type": "enum", "default": "on", "values": ["on", "off"], "description": "Automatic GPU memory fitting heuristic." },
++    { "flag": "--fit-target", "short": "-fitt", "category": "gpu", "type": "int", "default": "1024", "description": "Target free VRAM margin in MiB for auto-fit." },
++    { "flag": "--device", "short": "-dev", "category": "gpu", "type": "string", "default": "", "description": "Comma-separated GGML device names to use (use --list-devices to inspect)." },
++    { "flag": "--list-devices", "short": "", "category": "gpu", "type": "bool", "default": "false", "description": "Print available GGML backend devices and exit." },
++    { "flag": "--split-mode", "short": "-sm", "category": "gpu", "type": "enum", "default": "layer", "values": ["none", "layer", "row"], "description": "How to split model weights across multiple GPUs." },
++    { "flag": "--tensor-split", "short": "-ts", "category": "gpu", "type": "string", "default": "", "description": "Comma-separated proportions for splitting layers across GPUs." },
++    { "flag": "--main-gpu", "short": "-mg", "category": "gpu", "type": "int", "default": "0", "description": "Primary GPU index for scratch buffers and small tensors." },
++    { "flag": "--override-tensor", "short": "-ot", "category": "gpu", "type": "string", "default": "", "description": "Regex mapping tensor names to specific devices/buffer types (e.g. exps=CPU)." },
++    { "flag": "--cpu-moe", "short": "", "category": "gpu", "type": "bool", "default": "false", "description": "Keep all Mixture-of-Experts weights in CPU RAM." },
++    { "flag": "--n-cpu-moe", "short": "-ncmoe", "category": "gpu", "type": "int", "default": "0", "description": "Keep the first N MoE layers' experts on CPU." },
++    { "flag": "--no-op-offload", "short": "", "category": "gpu", "type": "bool", "default": "false", "description": "Disable offloading host tensor operations to GPU (prevents PCIe stalls in hybrid MoE)." },
++    { "flag": "--no-kv-offload", "short": "-nkvo", "category": "gpu", "type": "bool", "default": "false", "description": "Keep KV cache in CPU RAM instead of VRAM." },
++    { "flag": "--moe-cache-mib", "short": "", "category": "gpu", "type": "int", "default": "0", "description": "VRAM budget in MiB for dynamic MoE expert caching (if supported by build)." },
++    { "flag": "--moe-cache-cpu-share", "short": "", "category": "gpu", "type": "float", "default": "0", "description": "Fraction of MoE cache shared on CPU." },
++    { "flag": "--rpc", "short": "", "category": "gpu", "type": "string", "default": "", "description": "Comma-separated host:port list of llama-rpc-server workers." },
++
++    { "flag": "--ctx-size", "short": "-c", "category": "context", "type": "int", "default": "0", "description": "Prompt + generation context size (0 loads model's native training context)." },
++    { "flag": "--flash-attn", "short": "-fa", "category": "context", "type": "enum", "default": "auto", "values": ["auto", "on", "off"], "description": "Enable Flash Attention kernel (required for quantized KV cache)." },
++    { "flag": "--cache-type-k", "short": "-ctk", "category": "context", "type": "enum", "default": "f16", "values": ["f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"], "description": "Data type for K cache tensors." },
++    { "flag": "--cache-type-v", "short": "-ctv", "category": "context", "type": "enum", "default": "f16", "values": ["f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"], "description": "Data type for V cache tensors." },
++    { "flag": "--swa-full", "short": "", "category": "context", "type": "bool", "default": "false", "description": "Use full-size sliding-window attention cache." },
++    { "flag": "--rope-scaling", "short": "", "category": "context", "type": "enum", "default": "unspecified", "values": ["none", "linear", "yarn"], "description": "RoPE frequency scaling method for extended context." },
++    { "flag": "--rope-scale", "short": "", "category": "context", "type": "float", "default": "0", "description": "RoPE context scaling factor." },
++    { "flag": "--rope-freq-base", "short": "", "category": "context", "type": "float", "default": "0", "description": "RoPE base frequency override." },
++    { "flag": "--rope-freq-scale", "short": "", "category": "context", "type": "float", "default": "0", "description": "RoPE frequency scaling factor." },
++    { "flag": "--yarn-orig-ctx", "short": "", "category": "context", "type": "int", "default": "0", "description": "Original training context size for YaRN scaling." },
++    { "flag": "--no-context-shift", "short": "", "category": "context", "type": "bool", "default": "false", "description": "Disable automatic context shifting when context fills." },
++
++    { "flag": "--threads", "short": "-t", "category": "compute", "type": "int", "default": "-1", "description": "CPU threads used during token generation." },
++    { "flag": "--threads-batch", "short": "-tb", "category": "compute", "type": "int", "default": "-1", "description": "CPU threads used during prompt/batch processing." },
++    { "flag": "--cpu-mask", "short": "-C", "category": "compute", "type": "string", "default": "", "description": "CPU affinity hex mask for generation threads (e.g. pin to P-cores)." },
++    { "flag": "--cpu-range", "short": "-Cr", "category": "compute", "type": "string", "default": "", "description": "CPU core range for generation threads (e.g. 0-11)." },
++    { "flag": "--cpu-strict", "short": "", "category": "compute", "type": "int", "default": "0", "description": "Enforce strict CPU affinity." },
++    { "flag": "--prio", "short": "", "category": "compute", "type": "int", "default": "0", "description": "Process/thread scheduling priority (-1 low to 3 realtime)." },
++    { "flag": "--poll", "short": "", "category": "compute", "type": "int", "default": "50", "description": "Busy-wait polling percentage (0-100) before sleeping worker threads." },
++    { "flag": "--batch-size", "short": "-b", "category": "compute", "type": "int", "default": "2048", "description": "Logical maximum prompt batch size." },
++    { "flag": "--ubatch-size", "short": "-ub", "category": "compute", "type": "int", "default": "512", "description": "Physical micro-batch size (lower reduces compute buffer VRAM)." },
++    { "flag": "--numa", "short": "", "category": "compute", "type": "enum", "default": "", "values": ["distribute", "isolate", "numactl"], "description": "NUMA memory allocation policy for multi-socket hosts." },
++    { "flag": "--no-warmup", "short": "", "category": "compute", "type": "bool", "default": "false", "description": "Skip warmup inference pass on startup." },
++
++    { "flag": "--temp", "short": "", "category": "sampling", "type": "float", "default": "0.8", "description": "Sampling temperature." },
++    { "flag": "--top-k", "short": "", "category": "sampling", "type": "int", "default": "40", "description": "Top-k sampling cutoff (0 disables)." },
++    { "flag": "--top-p", "short": "", "category": "sampling", "type": "float", "default": "0.95", "description": "Nucleus top-p sampling cutoff." },
++    { "flag": "--min-p", "short": "", "category": "sampling", "type": "float", "default": "0.05", "description": "Minimum probability relative to top token." },
++    { "flag": "--typical", "short": "", "category": "sampling", "type": "float", "default": "1.0", "description": "Locally typical sampling parameter." },
++    { "flag": "--repeat-penalty", "short": "", "category": "sampling", "type": "float", "default": "1.0", "description": "Penalize repeated tokens." },
++    { "flag": "--repeat-last-n", "short": "", "category": "sampling", "type": "int", "default": "64", "description": "Window size for repeat penalty." },
++    { "flag": "--presence-penalty", "short": "", "category": "sampling", "type": "float", "default": "0.0", "description": "OpenAI-style presence penalty." },
++    { "flag": "--frequency-penalty", "short": "", "category": "sampling", "type": "float", "default": "0.0", "description": "OpenAI-style frequency penalty." },
++    { "flag": "--dry-multiplier", "short": "", "category": "sampling", "type": "float", "default": "0.0", "description": "DRY repetition penalty multiplier." },
++    { "flag": "--xtc-probability", "short": "", "category": "sampling", "type": "float", "default": "0.0", "description": "XTC sampler probability." },
++    { "flag": "--seed", "short": "-s", "category": "sampling", "type": "int", "default": "-1", "description": "RNG seed (-1 for random)." },
++    { "flag": "--n-predict", "short": "-n", "category": "sampling", "type": "int", "default": "-1", "description": "Maximum tokens to predict per completion (-1 infinite)." },
++
++    { "flag": "--model-draft", "short": "-md", "category": "speculative", "type": "path", "default": "", "description": "Path to draft GGUF model for speculative decoding." },
++    { "flag": "--spec-type", "short": "", "category": "speculative", "type": "enum", "default": "none", "values": ["none", "draft", "draft-dspark", "ngram-cache", "ngram-simple", "eagle3"], "description": "Speculative decoding strategy." },
++    { "flag": "--spec-draft-n-max", "short": "--draft-max", "category": "speculative", "type": "int", "default": "16", "description": "Maximum draft tokens speculated per verification step." },
++    { "flag": "--draft-min", "short": "", "category": "speculative", "type": "int", "default": "0", "description": "Minimum draft tokens to generate." },
++    { "flag": "--draft-p-min", "short": "", "category": "speculative", "type": "float", "default": "0.75", "description": "Minimum draft token acceptance probability." },
++    { "flag": "--n-gpu-layers-draft", "short": "-ngld", "category": "speculative", "type": "int", "default": "-1", "description": "GPU layers to offload for the draft model." },
++    { "flag": "--ctx-size-draft", "short": "-cd", "category": "speculative", "type": "int", "default": "0", "description": "Context size for the draft model." },
++
++    { "flag": "--host", "short": "", "category": "server", "type": "string", "default": "127.0.0.1", "description": "IP address to bind the HTTP server." },
++    { "flag": "--port", "short": "", "category": "server", "type": "int", "default": "8080", "description": "TCP port to listen on." },
++    { "flag": "--parallel", "short": "-np", "category": "server", "type": "int", "default": "-1", "description": "Number of concurrent inference slots." },
++    { "flag": "--cont-batching", "short": "-cb", "category": "server", "type": "bool", "default": "true", "description": "Enable continuous (dynamic) batching." },
++    { "flag": "--api-key", "short": "", "category": "server", "type": "string", "default": "", "description": "Bearer API key required for HTTP requests." },
++    { "flag": "--timeout", "short": "-to", "category": "server", "type": "int", "default": "600", "description": "Server read/write timeout in seconds." },
++    { "flag": "--threads-http", "short": "", "category": "server", "type": "int", "default": "-1", "description": "Worker threads dedicated to HTTP request handling." },
++    { "flag": "--cache-reuse", "short": "", "category": "server", "type": "int", "default": "0", "description": "Minimum chunk size for KV prefix reuse across requests." },
++    { "flag": "--cache-ram", "short": "-cram", "category": "server", "type": "int", "default": "8192", "description": "Host RAM MiB limit for prompt KV cache checkpoints." },
++    { "flag": "--metrics", "short": "", "category": "server", "type": "bool", "default": "false", "description": "Expose Prometheus /metrics endpoint." },
++    { "flag": "--slots", "short": "", "category": "server", "type": "bool", "default": "true", "description": "Expose /slots monitoring endpoint." },
++    { "flag": "--props", "short": "", "category": "server", "type": "bool", "default": "false", "description": "Allow POST updates to /props." },
++    { "flag": "--no-webui", "short": "", "category": "server", "type": "bool", "default": "false", "description": "Disable built-in browser web UI." },
++    { "flag": "--embeddings", "short": "", "category": "server", "type": "bool", "default": "false", "description": "Enable /v1/embeddings endpoint." },
++    { "flag": "--reranking", "short": "", "category": "server", "type": "bool", "default": "false", "description": "Enable /v1/rerank endpoint." },
++    { "flag": "--pooling", "short": "", "category": "server", "type": "enum", "default": "unspecified", "values": ["none", "mean", "cls", "last", "rank"], "description": "Pooling type for embedding and reranker models." },
++    { "flag": "--jinja", "short": "", "category": "server", "type": "bool", "default": "true", "description": "Enable Jinja2 chat template engine (required for tool calling)." },
++    { "flag": "--chat-template", "short": "", "category": "server", "type": "string", "default": "", "description": "Built-in chat template name override." },
++    { "flag": "--chat-template-file", "short": "", "category": "server", "type": "path", "default": "", "description": "Custom Jinja2 chat template file path." },
++    { "flag": "--reasoning-format", "short": "", "category": "server", "type": "enum", "default": "deepseek", "values": ["none", "deepseek", "deepseek-legacy", "auto"], "description": "Extract thinking tags into reasoning_content field." },
++    { "flag": "--reasoning-budget", "short": "", "category": "server", "type": "int", "default": "-1", "description": "Maximum reasoning tokens (-1 unlimited, 0 disables thinking)." },
++    { "flag": "--no-reasoning-preserve", "short": "", "category": "server", "type": "bool", "default": "false", "description": "Strip prior reasoning blocks from multi-turn chat history." },
++
++    { "flag": "--lora", "short": "", "category": "adapters", "type": "path", "default": "", "description": "Path to LoRA adapter GGUF." },
++    { "flag": "--lora-scaled", "short": "", "category": "adapters", "type": "string", "default": "", "description": "Path and scale factor for LoRA adapter." },
++    { "flag": "--control-vector", "short": "", "category": "adapters", "type": "path", "default": "", "description": "Path to steering control vector GGUF." },
++    { "flag": "--control-vector-scaled", "short": "", "category": "adapters", "type": "string", "default": "", "description": "Control vector path with scaling weight." },
++
++    { "flag": "--verbose", "short": "-v", "category": "logging", "type": "bool", "default": "false", "description": "Enable verbose debug logging." },
++    { "flag": "--log-disable", "short": "", "category": "logging", "type": "bool", "default": "false", "description": "Disable console logging." },
++    { "flag": "--log-file", "short": "", "category": "logging", "type": "path", "default": "", "description": "Write server logs to file." },
++    { "flag": "--log-colors", "short": "", "category": "logging", "type": "enum", "default": "auto", "values": ["on", "off", "auto"], "description": "ANSI color logging mode." }
++  ]
++}
+diff --git a/llamacpp/current/manifest.json b/llamacpp/current/manifest.json
+new file mode 100644
+index 0000000..a93178b
+--- /dev/null
++++ b/llamacpp/current/manifest.json
+@@ -0,0 +1,17 @@
++{
++  "schema_version": 1,
++  "version": "current",
++  "llama_cpp_build": "b12721",
++  "channel": "mainline",
++  "gguf_versions": [2, 3],
++  "default_server_binary": "llama-server",
++  "files": {
++    "binaries": "binaries.json",
++    "flags": "flags.json",
++    "backends": "backends.json",
++    "architectures": "architectures.json",
++    "quantizations": "quantizations.json",
++    "features": "features.json",
++    "env_vars": "env_vars.json"
++  }
++}
+diff --git a/llamacpp/current/quantizations.json b/llamacpp/current/quantizations.json
+new file mode 100644
+index 0000000..4909575
+--- /dev/null
++++ b/llamacpp/current/quantizations.json
+@@ -0,0 +1,38 @@
++{
++  "version": "current",
++  "quantizations": [
++    { "name": "F32", "ggml_type": 0, "bpw": 32.0, "kv_supported": true, "notes": "Full 32-bit float." },
++    { "name": "F16", "ggml_type": 1, "bpw": 16.0, "kv_supported": true, "notes": "Lossless half-precision; fastest KV cache prefill." },
++    { "name": "BF16", "ggml_type": 30, "bpw": 16.0, "kv_supported": true, "notes": "Brain float 16 native training precision." },
++    { "name": "Q8_0", "ggml_type": 8, "bpw": 8.5, "kv_supported": true, "notes": "Near-lossless 8-bit weights and balanced KV cache." },
++    { "name": "Q6_K", "ggml_type": 14, "bpw": 6.56, "kv_supported": false, "notes": "6-bit K-quant with negligible perplexity loss." },
++    { "name": "Q5_K_M", "ggml_type": 13, "bpw": 5.68, "kv_supported": false, "notes": "High-accuracy 5-bit K-quant." },
++    { "name": "Q5_K_S", "ggml_type": 13, "bpw": 5.54, "kv_supported": false, "notes": "Smaller 5-bit K-quant." },
++    { "name": "Q5_0", "ggml_type": 6, "bpw": 5.5, "kv_supported": true, "notes": "Legacy 5-bit block quant; supported for KV cache." },
++    { "name": "Q5_1", "ggml_type": 7, "bpw": 6.0, "kv_supported": true, "notes": "Legacy 5-bit affine quant; supported for KV cache." },
++    { "name": "Q4_K_M", "ggml_type": 12, "bpw": 4.85, "kv_supported": false, "notes": "Standard general-purpose 4-bit K-quant." },
++    { "name": "Q4_K_S", "ggml_type": 12, "bpw": 4.58, "kv_supported": false, "notes": "Compact 4-bit K-quant." },
++    { "name": "Q4_0", "ggml_type": 2, "bpw": 4.5, "kv_supported": true, "notes": "Fast 4-bit quant; compact KV cache option." },
++    { "name": "Q4_1", "ggml_type": 3, "bpw": 5.0, "kv_supported": true, "notes": "4-bit affine quant; supported for KV cache." },
++    { "name": "IQ4_NL", "ggml_type": 20, "bpw": 4.5, "kv_supported": true, "notes": "Non-linear 4-bit importance quant." },
++    { "name": "IQ4_XS", "ggml_type": 23, "bpw": 4.25, "kv_supported": false, "notes": "Compact non-linear 4-bit quant with low KLD." },
++    { "name": "MXFP4_MOE", "ggml_type": 39, "bpw": 4.25, "kv_supported": false, "notes": "Microscaling FP4 format used by GPT-OSS MoE models." },
++    { "name": "Q3_K_XL", "ggml_type": 11, "bpw": 3.9, "kv_supported": false, "notes": "Dynamic 3-bit quant with higher-precision sensitive layers." },
++    { "name": "Q3_K_L", "ggml_type": 11, "bpw": 3.89, "kv_supported": false, "notes": "Large 3-bit K-quant." },
++    { "name": "Q3_K_M", "ggml_type": 11, "bpw": 3.44, "kv_supported": false, "notes": "Balanced 3-bit K-quant." },
++    { "name": "Q3_K_S", "ggml_type": 11, "bpw": 3.16, "kv_supported": false, "notes": "Small 3-bit K-quant." },
++    { "name": "IQ3_M", "ggml_type": 19, "bpw": 3.66, "kv_supported": false, "notes": "Medium 3-bit importance quant." },
++    { "name": "IQ3_S", "ggml_type": 21, "bpw": 3.44, "kv_supported": false, "notes": "Small 3-bit importance quant." },
++    { "name": "IQ3_XS", "ggml_type": 21, "bpw": 3.3, "kv_supported": false, "notes": "Extra-small 3-bit importance quant." },
++    { "name": "IQ3_XXS", "ggml_type": 18, "bpw": 3.06, "kv_supported": false, "notes": "Ultra-compact 3-bit importance quant (sweet spot for 8 GB MoE)." },
++    { "name": "Q2_K", "ggml_type": 10, "bpw": 2.63, "kv_supported": false, "notes": "2-bit K-quant." },
++    { "name": "IQ2_M", "ggml_type": 22, "bpw": 2.7, "kv_supported": false, "notes": "Medium 2-bit importance quant." },
++    { "name": "IQ2_S", "ggml_type": 22, "bpw": 2.5, "kv_supported": false, "notes": "Small 2-bit importance quant." },
++    { "name": "IQ2_XS", "ggml_type": 17, "bpw": 2.31, "kv_supported": false, "notes": "Extra-small 2-bit importance quant." },
++    { "name": "IQ2_XXS", "ggml_type": 16, "bpw": 2.06, "kv_supported": false, "notes": "Ultra-compact 2-bit importance quant." },
++    { "name": "IQ1_M", "ggml_type": 29, "bpw": 1.75, "kv_supported": false, "notes": "1.75-bit importance quant." },
++    { "name": "IQ1_S", "ggml_type": 19, "bpw": 1.56, "kv_supported": false, "notes": "Extreme 1.56-bit quant (UD-IQ1_S dynamic)." },
++    { "name": "TQ1_0", "ggml_type": 34, "bpw": 1.69, "kv_supported": false, "notes": "Ternary 1.58-bit BitNet quantization." },
++    { "name": "TQ2_0", "ggml_type": 35, "bpw": 2.06, "kv_supported": false, "notes": "Ternary 2-bit BitNet quantization." }
++  ]
++}
+diff --git a/llamacpp/fs.go b/llamacpp/fs.go
+new file mode 100644
+index 0000000..e506655
+--- /dev/null
++++ b/llamacpp/fs.go
+@@ -0,0 +1,9 @@
++package llamacpp
++
++import "embed"
++
++// FS embeds the version registry and all files for the current llama.cpp release
++// directly inside the standalone llamarun binary as a zero-dependency fallback.
++//
++//go:embed index.json current/*.json
++var FS embed.FS
+diff --git a/llamacpp/index.json b/llamacpp/index.json
+new file mode 100644
+index 0000000..a94ca8a
+--- /dev/null
++++ b/llamacpp/index.json
+@@ -0,0 +1,16 @@
++{
++  "schema_version": 1,
++  "default_version": "current",
++  "versions": [
++    {
++      "id": "current",
++      "label": "llama.cpp Current Mainline (b12721+)",
++      "build": "b12721",
++      "channel": "mainline",
++      "dir": "current",
++      "manifest": "current/manifest.json",
++      "default": true,
++      "notes": "Complete catalog covering mainline llama.cpp binaries, flags, GGML backends, architectures, quantizations, speculative decoding (including DSpark/EAGLE3), multimodal mtmd, and HTTP endpoints."
++    }
++  ]
++}
