@@ -1,0 +1,89 @@
+name: Apply Patches
+
+on:
+  workflow_dispatch:
+    inputs:
+      patches_dir:
+        description: 'Directory containing .patch files'
+        required: false
+        default: 'patches'
+        type: string
+      delete_applied_patches:
+        description: 'Remove applied .patch files from patches/ after committing'
+        required: false
+        default: true
+        type: boolean
+      commit_message:
+        description: 'Optional commit message override'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apply-patches-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  apply-patches:
+    name: Apply Patches & Update Repo
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Apply patches
+        shell: bash
+        env:
+          PATCHES_DIR: ${{ inputs.patches_dir }}
+        run: |
+          set -euo pipefail
+          chmod +x ./scripts/apply_patches.sh
+          bash ./scripts/apply_patches.sh --patches-dir "$PATCHES_DIR" --skip-applied
+
+      - name: Verify build and tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -race -v ./...
+          CGO_ENABLED=0 go build -o /tmp/llamarun-verify ./cmd/llamarun
+
+      - name: Remove applied .patch files
+        if: ${{ inputs.delete_applied_patches }}
+        shell: bash
+        env:
+          PATCHES_DIR: ${{ inputs.patches_dir }}
+        run: |
+          set -euo pipefail
+          find "$PATCHES_DIR" -maxdepth 1 -type f -name '*.patch' -delete
+
+      - name: Commit and push updated repository
+        shell: bash
+        env:
+          PATCHES_DIR: ${{ inputs.patches_dir }}
+          CUSTOM_MSG: ${{ inputs.commit_message }}
+        run: |
+          set -euo pipefail
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+          COMMIT_MSG="${CUSTOM_MSG:-chore(patches): apply patches from ${PATCHES_DIR}/}"
+          git commit -m "$COMMIT_MSG"
+          git push origin "HEAD:${GITHUB_REF_NAME}"

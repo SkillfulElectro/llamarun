@@ -1,0 +1,152 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'SemVer tag to release (e.g. v0.1.0)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark release as prerelease'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux
+            goos: linux
+            native_arch: amd64
+            native_artifact: llamarun-linux-amd64
+            cross_arch: arm64
+            cross_artifact: llamarun-linux-arm64
+          - os: windows-latest
+            label: windows
+            goos: windows
+            native_arch: amd64
+            native_artifact: llamarun-windows-amd64.exe
+            cross_arch: arm64
+            cross_artifact: llamarun-windows-arm64.exe
+          - os: macos-latest
+            label: macos
+            goos: darwin
+            native_arch: arm64
+            native_artifact: llamarun-darwin-arm64
+            cross_arch: amd64
+            cross_artifact: llamarun-darwin-amd64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Apply patches
+        shell: bash
+        run: bash ./scripts/apply_patches.sh --patches-dir patches
+
+      - name: Run tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -race -v ./...
+
+      - name: Build standalone binaries
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          TARGET_OS: ${{ matrix.goos }}
+          NATIVE_ARCH: ${{ matrix.native_arch }}
+          NATIVE_ARTIFACT: ${{ matrix.native_artifact }}
+          CROSS_ARCH: ${{ matrix.cross_arch }}
+          CROSS_ARTIFACT: ${{ matrix.cross_artifact }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          LDFLAGS="-s -w -X main.version=${RELEASE_VERSION}"
+          CGO_ENABLED=0 GOOS="$TARGET_OS" GOARCH="$NATIVE_ARCH" \
+            go build -trimpath -ldflags="$LDFLAGS" -o "dist/$NATIVE_ARTIFACT" ./cmd/llamarun
+          CGO_ENABLED=0 GOOS="$TARGET_OS" GOARCH="$CROSS_ARCH" \
+            go build -trimpath -ldflags="$LDFLAGS" -o "dist/$CROSS_ARTIFACT" ./cmd/llamarun
+
+      - name: Smoke test standalone binary
+        shell: bash
+        env:
+          NATIVE_ARTIFACT: ${{ matrix.native_artifact }}
+        run: |
+          set -euo pipefail
+          ./dist/"$NATIVE_ARTIFACT" --version
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: llamarun-${{ matrix.label }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate version
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid version '$RELEASE_VERSION'. Expected SemVer tag like v0.1.0" >&2
+            exit 1
+          fi
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum llamarun-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          args=(
+            "$RELEASE_VERSION"
+            dist/*
+            --title "llamarun $RELEASE_VERSION"
+            --generate-notes
+          )
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "${args[@]}"
