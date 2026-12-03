@@ -1,0 +1,19 @@
+{
+  "name": "inkling-2-mini-32k-fast",
+  "server_path": "./llama-server",
+  "model_path": "/path/to/Inkling-2-Mini-UD-IQ3_XXS.gguf",
+  "ctx_size": 32768,
+  "kv_cache_type": "f16",
+  "gpu_looped_layers": 12,
+  "threads": 8,
+  "threads_batch": 14,
+  "batch_size": 512,
+  "ubatch_size": 128,
+  "flash_attn": true,
+  "no_op_offload": true,
+  "port": 8080,
+  "temp": 1.0,
+  "top_p": 1.0,
+  "top_k": 0,
+  "min_p": 0.0
+}
