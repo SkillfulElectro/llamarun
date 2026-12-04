@@ -1,18 +1,3 @@
-diff --git a/.gitignore b/.gitignore
-index cc52c3d..bbc318a 100644
---- a/.gitignore
-+++ b/.gitignore
-@@ -1,8 +1,8 @@
- # Binaries
- /bin/
- /dist/
--llamarun
--llamarun.exe
-+/llamarun
-+/llamarun.exe
- 
- # Test & coverage artifacts
- *.out
 diff --git a/README.md b/README.md
 index 03badbc..aae262d 100644
 --- a/README.md
